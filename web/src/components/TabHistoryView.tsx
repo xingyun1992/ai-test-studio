@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   XCircle,
   Loader2,
+  Clock,
   PlayCircle,
   FileBarChart2,
   Download,
@@ -13,6 +14,7 @@ import {
   X,
   TrendingUp,
   Search,
+  Square,
 } from 'lucide-react';
 import type { RunListItem } from '@shared/types';
 import { formatDuration } from '../api';
@@ -23,6 +25,7 @@ interface Props {
   onOpenRun: (runId: string, targetTab: 1 | 2 | 3) => void;
   onUpdateLabel: (runId: string, label: string) => Promise<void>;
   onDeleteRun: (runId: string) => Promise<void>;
+  onStopRun?: (runId: string) => void;
 }
 
 export const TabHistoryView: React.FC<Props> = ({
@@ -31,6 +34,7 @@ export const TabHistoryView: React.FC<Props> = ({
   onOpenRun,
   onUpdateLabel,
   onDeleteRun,
+  onStopRun,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'passed' | 'failed'>('all');
   const [search, setSearch] = useState('');
@@ -38,7 +42,7 @@ export const TabHistoryView: React.FC<Props> = ({
   const [editingLabel, setEditingLabel] = useState('');
 
   const stats = useMemo(() => {
-    const completed = runs.filter((r) => r.status !== 'running');
+    const completed = runs.filter((r) => r.status !== 'running' && r.status !== 'queued');
     const passedRuns = completed.filter((r) => r.status === 'passed').length;
     const failedRuns = completed.filter((r) => r.status === 'failed' || r.status === 'error').length;
     const avgPassRate =
@@ -247,6 +251,8 @@ export const TabHistoryView: React.FC<Props> = ({
                             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                           ) : r.status === 'running' ? (
                             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-400" />
+                          ) : r.status === 'queued' ? (
+                            <Clock className="h-4 w-4 shrink-0 text-amber-400" />
                           ) : (
                             <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
                           )}
@@ -255,7 +261,17 @@ export const TabHistoryView: React.FC<Props> = ({
                               <span>
                                 {new Date(r.startedAt).toLocaleString('zh-CN', { hour12: false })}
                               </span>
-                              {isLatest && (
+                              {r.status === 'running' && (
+                                <span className="rounded bg-sky-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-sky-300">
+                                  执行中
+                                </span>
+                              )}
+                              {r.status === 'queued' && (
+                                <span className="rounded bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-amber-300">
+                                  排队中
+                                </span>
+                              )}
+                              {isLatest && r.status !== 'running' && r.status !== 'queued' && (
                                 <span className="rounded bg-blue-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-blue-300">
                                   最新
                                 </span>
@@ -378,7 +394,16 @@ export const TabHistoryView: React.FC<Props> = ({
                           >
                             <Download className="h-3 w-3" /> HTML
                           </a>
-                          {r.status !== 'running' && (
+                          {(r.status === 'running' || r.status === 'queued') && onStopRun ? (
+                            <button
+                              onClick={() => onStopRun(r.id)}
+                              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/25"
+                              title={r.status === 'queued' ? '取消此排队任务' : '停止当前任务'}
+                            >
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                              {r.status === 'queued' ? '取消排队' : '停止'}
+                            </button>
+                          ) : (
                             <button
                               onClick={() => {
                                 if (window.confirm('确认永久删除这条历史测试记录及其缓存截图？')) {

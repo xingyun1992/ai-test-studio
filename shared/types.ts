@@ -338,7 +338,30 @@ export interface RunSummary {
   moduleBreakdown: ModuleBreakdown[];
 }
 
-export type RunStatus = 'running' | 'passed' | 'failed' | 'stopped' | 'error';
+export type RunStatus = 'queued' | 'running' | 'passed' | 'failed' | 'stopped' | 'error';
+
+export interface TaskQueueItem {
+  id: string;
+  workspaceId: string;
+  workspaceName: string;
+  configFile: string;
+  status: RunStatus;
+  label?: string;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number;
+  queuePosition: number | null;
+  total: number;
+  completed: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  running: number;
+  passRate: number;
+  currentCaseKey?: string;
+  currentCaseTitle?: string;
+  currentStepTitle?: string;
+}
 
 export interface TestRunRecord {
   id: string;
@@ -421,7 +444,7 @@ export interface TraceFramesResponse {
 }
 
 export interface WsServerMessage {
-  type: 'run:update' | 'run:log' | 'run:complete';
+  type: 'run:update' | 'run:log' | 'run:complete' | 'tasks:update';
   runId: string;
   workspaceId: string;
   payload: unknown;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderOpen,
   FolderPlus,
@@ -10,17 +10,23 @@ import {
   AlertCircle,
   ChevronDown,
   SlidersHorizontal,
+  Activity,
+  Clock,
+  Loader2,
+  Play,
+  Square,
 } from 'lucide-react';
 import type {
   RunCaseResult,
   RunListItem,
   ScannedTestCase,
+  TaskQueueItem,
   TestPreset,
   TestRunRecord,
   WorkspaceOverview,
   WorkspaceScanResult,
 } from '@shared/types';
-import { api, connectStudioWs } from './api';
+import { api, connectStudioWs, formatDuration } from './api';
 import { AddWorkspaceModal } from './components/AddWorkspaceModal';
 import { WorkspaceEnvModal } from './components/WorkspaceEnvModal';
 import { WorkspaceSwitcherPanel } from './components/WorkspaceSwitcherPanel';
@@ -29,6 +35,7 @@ import { TabExecutionView } from './components/TabExecutionView';
 import { TabSummaryView } from './components/TabSummaryView';
 import { TabResultsView } from './components/TabResultsView';
 import { TabHistoryView } from './components/TabHistoryView';
+import { TaskQueueDrawer } from './components/TaskQueueDrawer';
 
 export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceOverview[]>([]);
@@ -43,6 +50,15 @@ export default function App() {
 
   const [runsHistory, setRunsHistory] = useState<RunListItem[]>([]);
   const [activeRun, setActiveRun] = useState<TestRunRecord | null>(null);
+  const [tasks, setTasks] = useState<TaskQueueItem[]>([]);
+  const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  const pendingOpenTaskRef = useRef<{
+    workspaceId: string;
+    runId: string;
+    caseKey?: string;
+    focusRunning?: boolean;
+  } | null>(null);
 
   // Quick run options
   const [headed, setHeaded] = useState(false);
@@ -84,9 +100,19 @@ export default function App() {
     }
   }, []);
 
+  const loadTasks = useCallback(async () => {
+    try {
+      const { tasks: list } = await api.listTasks();
+      setTasks(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     loadWorkspaces();
-  }, [loadWorkspaces]);
+    loadTasks();
+  }, [loadWorkspaces, loadTasks]);
 
   // Load scan, presets & recent runs when workspace changes
   const refreshScan = useCallback(async (wsId: string, forceRescan = false) => {
@@ -133,15 +159,34 @@ export default function App() {
     try {
       const { runs } = await api.listRuns(wsId);
       setRunsHistory(runs);
-      if (runs.length > 0) {
-        const { run } = await api.getRun(runs[0].id);
+      const pending =
+        pendingOpenTaskRef.current?.workspaceId === wsId ? pendingOpenTaskRef.current : null;
+      if (pending) {
+        pendingOpenTaskRef.current = null;
+      }
+
+      const targetRunId =
+        pending?.runId ||
+        runs.find((r) => r.status === 'running')?.id ||
+        runs[0]?.id;
+
+      if (targetRunId) {
+        const { run } = await api.getRun(targetRunId);
         setActiveRun(run);
-        // Prefer focusing the first non-setup business case
+        const runningCase = run.cases.find((c) => c.status === 'running');
+        const pendingCase = pending?.caseKey
+          ? run.cases.find((c) => c.caseKey === pending.caseKey)
+          : undefined;
         const firstBiz =
+          (pending?.focusRunning ? runningCase || pendingCase : pendingCase) ||
+          runningCase ||
           run.cases.find((c) => !c.businessDoc?.isSetup && !c.file.includes('.setup.')) ||
           run.cases[0];
         if (firstBiz) {
           setSelectedCaseKey(firstBiz.caseKey);
+        }
+        if (pending) {
+          setActiveTab(1);
         }
       } else {
         setActiveRun(null);
@@ -170,23 +215,39 @@ export default function App() {
   // Subscribe to real-time WebSocket updates
   useEffect(() => {
     const disconnect = connectStudioWs((msg) => {
+      if (msg.type === 'tasks:update') {
+        const payload = msg.payload as { tasks?: TaskQueueItem[] };
+        if (Array.isArray(payload.tasks)) {
+          setTasks(payload.tasks);
+        }
+        return;
+      }
+
       if (msg.type === 'run:update' || msg.type === 'run:complete') {
         const updated = msg.payload as TestRunRecord;
         if (updated.workspaceId !== activeWsId) return;
 
         if (msg.type === 'run:complete') {
-          // Fetch enriched run with businessDoc & refreshed trace screenshots
-          api
-            .getRun(updated.id)
-            .then(({ run }) => setActiveRun(run))
-            .catch(() => setActiveRun(updated));
+          // Fetch enriched run with businessDoc & refreshed trace screenshots (only replace if user is viewing it)
+          setActiveRun((prev) => {
+            if (!prev || prev.id === updated.id) {
+              api
+                .getRun(updated.id)
+                .then(({ run }) => setActiveRun((cur) => (cur?.id === updated.id ? run : cur)))
+                .catch(() => {});
+              return updated;
+            }
+            return prev;
+          });
           api
             .listRuns(updated.workspaceId)
             .then((res) => setRunsHistory(res.runs))
             .catch(() => {});
           loadWorkspaces(updated.workspaceId);
           showToast(
-            updated.summary.failed > 0
+            updated.status === 'stopped'
+              ? '任务已停止'
+              : updated.summary.failed > 0
               ? `执行完成：${updated.summary.passed} 通过 / ${updated.summary.failed} 失败`
               : updated.summary.passed === 0
               ? `执行结束：未实际执行用例（跳过 ${updated.summary.skipped} 条）`
@@ -197,15 +258,66 @@ export default function App() {
           return;
         }
 
+        // Refresh history list when a new queued/running run appears so history tab stays in sync
+        if (updated.status === 'queued' || updated.status === 'running') {
+          setRunsHistory((prev) => {
+            if (prev.some((r) => r.id === updated.id)) {
+              return prev.map((r) =>
+                r.id === updated.id
+                  ? {
+                      ...r,
+                      status: updated.status,
+                      startedAt: updated.startedAt,
+                      durationMs: updated.durationMs,
+                      total: updated.summary.total,
+                      passed: updated.summary.passed,
+                      failed: updated.summary.failed,
+                      skipped: updated.summary.skipped,
+                      passRate: updated.summary.passRate,
+                    }
+                  : r
+              );
+            }
+            return [
+              {
+                id: updated.id,
+                workspaceId: updated.workspaceId,
+                workspaceName: updated.workspaceName,
+                configFile: updated.configFile,
+                status: updated.status,
+                startedAt: updated.startedAt,
+                finishedAt: updated.finishedAt,
+                durationMs: updated.durationMs,
+                total: updated.summary.total,
+                passed: updated.summary.passed,
+                failed: updated.summary.failed,
+                skipped: updated.summary.skipped,
+                passRate: updated.summary.passRate,
+                newFailures: updated.summary.newFailures,
+                label: updated.options.label,
+              },
+              ...prev,
+            ];
+          });
+        }
+
         setActiveRun((prev) => {
-          if (!prev || prev.id === updated.id || updated.status === 'running') {
+          if (!prev || prev.id === updated.id) {
+            return updated;
+          }
+          // If a queued task was promoted to running while user was viewing a finished run, keep history browsing
+          // unless the user had nothing open; live progress bar lets them jump with 1 click.
+          if (updated.status === 'running' && prev.status === 'queued') {
             return updated;
           }
           return prev;
         });
-        const runningCase = updated.cases.find((c) => c.status === 'running');
-        if (runningCase) {
-          setSelectedCaseKey((prev) => prev || runningCase.caseKey);
+
+        if (updated.status === 'running') {
+          const runningCase = updated.cases.find((c) => c.status === 'running');
+          if (runningCase) {
+            setSelectedCaseKey((prev) => prev || runningCase.caseKey);
+          }
         }
       } else if (msg.type === 'run:log') {
         const payload = msg.payload as { lines?: string[] };
@@ -274,23 +386,40 @@ export default function App() {
 
     setBannerError('');
     try {
-      const { run } = await api.startRun(activeWorkspace.id, {
+      const { run, queuePosition } = await api.startRun(activeWorkspace.id, {
         headed,
         slowMo,
         traceMode,
         targets,
         label,
       });
-      setActiveRun(run);
-      if (run.cases.length > 0) {
-        setSelectedCaseKey(run.cases[0].caseKey);
+      loadTasks();
+      api
+        .listRuns(activeWorkspace.id)
+        .then((res) => setRunsHistory(res.runs))
+        .catch(() => {});
+
+      if (run.status === 'queued') {
+        if (!activeRun) {
+          setActiveRun(run);
+        }
+        showToast(
+          label
+            ? `已加入排队队列（第 #${queuePosition ?? 1} 位）：${label}`
+            : `已加入排队队列（第 #${queuePosition ?? 1} 位，共 ${targets.length} 条），前序完成后自动执行`
+        );
+      } else {
+        setActiveRun(run);
+        if (run.cases.length > 0) {
+          setSelectedCaseKey(run.cases[0].caseKey);
+        }
+        setActiveTab(1);
+        showToast(
+          label
+            ? `已启动套餐「${label}」（${targets.length} 条）...`
+            : `已启动 ${targets.length} 条测试用例...`
+        );
       }
-      setActiveTab(1);
-      showToast(
-        label
-          ? `已启动套餐「${label}」（${targets.length} 条）...`
-          : `已启动 ${targets.length} 条测试用例...`
-      );
     } catch (err) {
       setBannerError((err as Error).message);
     }
@@ -302,11 +431,17 @@ export default function App() {
     await startRunWithCases(selected);
   };
 
-  const handleStopRun = async () => {
-    if (!activeRun) return;
+  const handleStopRun = async (targetRunId?: string) => {
+    const idToStop =
+      targetRunId ||
+      tasks.find((t) => t.workspaceId === activeWsId && t.status === 'running')?.id ||
+      activeRun?.id;
+    if (!idToStop) return;
+    const targetTask = tasks.find((t) => t.id === idToStop);
     try {
-      await api.stopRun(activeRun.id);
-      showToast('正在停止测试进程...');
+      await api.stopRun(idToStop);
+      loadTasks();
+      showToast(targetTask?.status === 'queued' ? '已取消该排队任务' : '正在停止测试进程...');
     } catch (err) {
       setBannerError((err as Error).message);
     }
@@ -316,20 +451,31 @@ export default function App() {
     if (!activeRun) return;
     setBannerError('');
     try {
-      const { run } = await api.rerunFailed(activeRun.id);
-      setActiveRun(run);
-      if (run.cases.length > 0) {
-        setSelectedCaseKey(run.cases[0].caseKey);
+      const { run, queuePosition } = await api.rerunFailed(activeRun.id);
+      loadTasks();
+      if (activeWsId) {
+        api
+          .listRuns(activeWsId)
+          .then((res) => setRunsHistory(res.runs))
+          .catch(() => {});
       }
-      setActiveTab(1);
-      showToast(`正在重跑 ${run.cases.length} 条失败用例...`);
+      if (run.status === 'queued') {
+        showToast(`失败用例（${run.cases.length} 条）已加入排队队列（第 #${queuePosition ?? 1} 位）`);
+      } else {
+        setActiveRun(run);
+        if (run.cases.length > 0) {
+          setSelectedCaseKey(run.cases[0].caseKey);
+        }
+        setActiveTab(1);
+        showToast(`正在重跑 ${run.cases.length} 条失败用例...`);
+      }
     } catch (err) {
       setBannerError((err as Error).message);
     }
   };
 
   const handleRerunSingleCase = async (target: RunCaseResult) => {
-    if (!activeWorkspace || activeRun?.status === 'running') return;
+    if (!activeWorkspace) return;
     const matchedScan = scan?.cases.find(
       (sc) =>
         sc.caseKey === target.caseKey ||
@@ -467,11 +613,133 @@ export default function App() {
     }
   };
 
-  const isRunning = activeRun?.status === 'running';
-  const failedCount = activeRun?.summary.failed || 0;
-  const isViewingOlderRun = Boolean(
-    activeRun && runsHistory.length > 0 && runsHistory[0].id !== activeRun.id
+  const handleOpenTask = useCallback(
+    async (task: TaskQueueItem, focusRunningCase = false) => {
+      setTaskDrawerOpen(false);
+      if (task.workspaceId !== activeWsId) {
+        pendingOpenTaskRef.current = {
+          workspaceId: task.workspaceId,
+          runId: task.id,
+          caseKey: task.currentCaseKey,
+          focusRunning: focusRunningCase,
+        };
+        setActiveWsId(task.workspaceId);
+        return;
+      }
+      try {
+        const { run } = await api.getRun(task.id);
+        setActiveRun(run);
+        const runningCase = run.cases.find((c) => c.status === 'running');
+        const matchedTaskCase = task.currentCaseKey
+          ? run.cases.find((c) => c.caseKey === task.currentCaseKey)
+          : undefined;
+        const targetCase =
+          (focusRunningCase ? runningCase || matchedTaskCase : matchedTaskCase) ||
+          runningCase ||
+          run.cases.find((c) => !c.businessDoc?.isSetup && !c.file.includes('.setup.')) ||
+          run.cases[0];
+        if (targetCase) {
+          setSelectedCaseKey(targetCase.caseKey);
+        }
+        setActiveTab(1);
+      } catch (err) {
+        setBannerError((err as Error).message);
+      }
+    },
+    [activeWsId]
   );
+
+  const runningTasks = useMemo(() => tasks.filter((t) => t.status === 'running'), [tasks]);
+  const queuedTasks = useMemo(() => tasks.filter((t) => t.status === 'queued'), [tasks]);
+  const wsRunningTask = useMemo(
+    () => runningTasks.find((t) => t.workspaceId === activeWsId) || null,
+    [runningTasks, activeWsId]
+  );
+  const wsQueuedTasks = useMemo(
+    () => queuedTasks.filter((t) => t.workspaceId === activeWsId),
+    [queuedTasks, activeWsId]
+  );
+
+  const isRunning = activeRun?.status === 'running';
+  const wsHasRunning = Boolean(wsRunningTask) || Boolean(isRunning);
+  const failedCount = activeRun?.summary.failed || 0;
+  const latestRunId = wsRunningTask?.id || runsHistory[0]?.id;
+  const isViewingOlderRun = Boolean(
+    activeRun &&
+      latestRunId &&
+      latestRunId !== activeRun.id &&
+      activeRun.status !== 'running' &&
+      activeRun.status !== 'queued'
+  );
+
+  // Tick elapsed timer once per second while active workspace has a running task
+  useEffect(() => {
+    if (!wsHasRunning) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [wsHasRunning]);
+
+  const liveProgressInfo = useMemo(() => {
+    if (wsRunningTask) {
+      const total = Math.max(0, wsRunningTask.total);
+      const completed = Math.min(total, wsRunningTask.completed);
+      const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+      return {
+        task: wsRunningTask,
+        total,
+        completed,
+        passed: wsRunningTask.passed,
+        failed: wsRunningTask.failed,
+        skipped: wsRunningTask.skipped,
+        running: wsRunningTask.running,
+        pct,
+        currentCaseKey: wsRunningTask.currentCaseKey,
+        currentCaseTitle: wsRunningTask.currentCaseTitle,
+        currentStepTitle: wsRunningTask.currentStepTitle,
+        elapsedMs: Math.max(
+          wsRunningTask.durationMs || 0,
+          liveNowMs - new Date(wsRunningTask.startedAt).getTime()
+        ),
+      };
+    }
+    if (activeRun && activeRun.status === 'running') {
+      const total = activeRun.summary.total || activeRun.cases.length;
+      const completed = activeRun.cases.filter(
+        (c) =>
+          c.status === 'passed' ||
+          c.status === 'failed' ||
+          c.status === 'timedOut' ||
+          c.status === 'skipped' ||
+          c.status === 'interrupted'
+      ).length;
+      const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+      const runningCase =
+        activeRun.cases.find((c) => c.status === 'running' && !c.file.includes('.setup.')) ||
+        activeRun.cases.find((c) => c.status === 'running');
+      const latestStep = runningCase
+        ? [...runningCase.steps].reverse().find((st) => st.category !== 'hook' && st.displayTitle)
+        : undefined;
+      return {
+        task: null as TaskQueueItem | null,
+        total,
+        completed,
+        passed: activeRun.summary.passed,
+        failed: activeRun.summary.failed,
+        skipped: activeRun.summary.skipped,
+        running: activeRun.summary.running,
+        pct,
+        currentCaseKey: runningCase?.caseKey,
+        currentCaseTitle: runningCase?.title,
+        currentStepTitle: latestStep?.displayTitle,
+        elapsedMs: Math.max(
+          activeRun.durationMs || 0,
+          liveNowMs - new Date(activeRun.startedAt).getTime()
+        ),
+      };
+    }
+    return null;
+  }, [wsRunningTask, activeRun, liveNowMs]);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
@@ -583,6 +851,38 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => setTaskDrawerOpen(true)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition ${
+              runningTasks.length > 0
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                : queuedTasks.length > 0
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-600 hover:text-white'
+            }`}
+            title="打开全局任务列表，查看所有进行中、排队中和最近完成的测试任务"
+          >
+            {runningTasks.length > 0 ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+            ) : (
+              <Activity className="h-3.5 w-3.5 text-sky-400" />
+            )}
+            <span>任务列表</span>
+            {(runningTasks.length > 0 || queuedTasks.length > 0) && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/90 px-1.5 py-0.5 text-[10px] font-semibold">
+                {runningTasks.length > 0 && (
+                  <span className="text-sky-300">{runningTasks.length} 运行中</span>
+                )}
+                {runningTasks.length > 0 && queuedTasks.length > 0 && (
+                  <span className="text-slate-600">·</span>
+                )}
+                {queuedTasks.length > 0 && (
+                  <span className="text-amber-300">{queuedTasks.length} 排队</span>
+                )}
+              </span>
+            )}
+          </button>
+
+          <button
             onClick={() => setActiveTab(4)}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition ${
               activeTab === 4
@@ -634,11 +934,12 @@ export default function App() {
             setActiveTab(1);
           }}
           runCaseMap={runCaseMap}
-          isRunning={Boolean(isRunning)}
+          isRunning={wsHasRunning}
+          queuedCount={wsQueuedTasks.length}
           scanning={scanning}
           onRunSelected={handleRunSelected}
           onRunCasesDirect={startRunWithCases}
-          onStopRun={handleStopRun}
+          onStopRun={() => handleStopRun()}
           onRerunFailed={handleRerunFailed}
           onRescan={() => activeWsId && refreshScan(activeWsId, true)}
           onCreatePreset={handleCreatePreset}
@@ -719,7 +1020,13 @@ export default function App() {
                     })}
                   </span>
                   <button
-                    onClick={() => runsHistory[0] && handleSelectHistoryRun(runsHistory[0].id)}
+                    onClick={() => {
+                      if (wsRunningTask) {
+                        handleOpenTask(wsRunningTask, true);
+                      } else if (runsHistory[0]) {
+                        handleSelectHistoryRun(runsHistory[0].id);
+                      }
+                    }}
                     className="rounded bg-amber-500/30 px-1.5 py-0.2 font-semibold text-amber-100 hover:bg-amber-500/45"
                   >
                     回到最新
@@ -735,13 +1042,155 @@ export default function App() {
             </div>
           </div>
 
+          {/* Live Task Progress Banner */}
+          {liveProgressInfo && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/25 bg-sky-950/25 px-4 py-2 text-xs">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1.5 font-semibold text-sky-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>执行中</span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-800">
+                    <div className="flex h-full w-full">
+                      <div
+                        style={{
+                          width: `${
+                            liveProgressInfo.total > 0
+                              ? (liveProgressInfo.passed / liveProgressInfo.total) * 100
+                              : 0
+                          }%`,
+                        }}
+                        className="bg-emerald-500 transition-all duration-300"
+                      />
+                      <div
+                        style={{
+                          width: `${
+                            liveProgressInfo.total > 0
+                              ? (liveProgressInfo.failed / liveProgressInfo.total) * 100
+                              : 0
+                          }%`,
+                        }}
+                        className="bg-rose-500 transition-all duration-300"
+                      />
+                      <div
+                        style={{
+                          width: `${
+                            liveProgressInfo.total > 0
+                              ? (liveProgressInfo.skipped / liveProgressInfo.total) * 100
+                              : 0
+                          }%`,
+                        }}
+                        className="bg-slate-500 transition-all duration-300"
+                      />
+                    </div>
+                  </div>
+                  <span className="font-mono text-[11px] font-semibold text-slate-100">
+                    {liveProgressInfo.completed} / {liveProgressInfo.total} ({liveProgressInfo.pct}%)
+                  </span>
+                  <span className="font-mono text-[11px] text-emerald-400">
+                    通过 {liveProgressInfo.passed}
+                  </span>
+                  {liveProgressInfo.failed > 0 && (
+                    <span className="font-mono text-[11px] text-rose-400">
+                      失败 {liveProgressInfo.failed}
+                    </span>
+                  )}
+                  <span className="font-mono text-[11px] text-slate-400">
+                    已耗时 {formatDuration(liveProgressInfo.elapsedMs)}
+                  </span>
+                </div>
+
+                {liveProgressInfo.currentCaseTitle && (
+                  <button
+                    onClick={() => {
+                      if (liveProgressInfo.task) {
+                        handleOpenTask(liveProgressInfo.task, true);
+                      } else if (liveProgressInfo.currentCaseKey) {
+                        setSelectedCaseKey(liveProgressInfo.currentCaseKey);
+                        setActiveTab(1);
+                      }
+                    }}
+                    className="inline-flex min-w-0 max-w-[380px] items-center gap-1.5 rounded-md border border-sky-500/30 bg-slate-900/80 px-2 py-0.5 text-[11px] text-sky-200 transition hover:border-sky-400/60 hover:bg-slate-800"
+                    title={`点击跳转到正在执行的用例：${liveProgressInfo.currentCaseTitle}${
+                      liveProgressInfo.currentStepTitle
+                        ? ` · 当前步骤：${liveProgressInfo.currentStepTitle}`
+                        : ''
+                    }`}
+                  >
+                    <Play className="h-2.5 w-2.5 shrink-0 fill-sky-400 text-sky-400" />
+                    <span className="truncate">正在跑：{liveProgressInfo.currentCaseTitle}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {wsQueuedTasks.length > 0 && (
+                  <button
+                    onClick={() => setTaskDrawerOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <Clock className="h-3 w-3" />
+                    排队中 ({wsQueuedTasks.length})
+                  </button>
+                )}
+                {liveProgressInfo.task && activeRun?.id !== liveProgressInfo.task.id && (
+                  <button
+                    onClick={() => handleOpenTask(liveProgressInfo.task!, true)}
+                    className="rounded-md bg-sky-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-sky-500"
+                  >
+                    切回实时进度
+                  </button>
+                )}
+                <button
+                  onClick={() => setTaskDrawerOpen(true)}
+                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:border-slate-600 hover:text-white"
+                >
+                  任务列表
+                </button>
+                <button
+                  onClick={() => handleStopRun(liveProgressInfo.task?.id || activeRun?.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  停止
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!liveProgressInfo && activeRun?.status === 'queued' && (
+            <div className="flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-950/25 px-4 py-2 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <Clock className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-semibold">当前任务正在排队等待执行</span>
+                <span className="text-amber-300/80">共 {activeRun.cases.length} 条用例，前序任务结束后将自动开始</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setTaskDrawerOpen(true)}
+                  className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] hover:bg-amber-500/25"
+                >
+                  查看任务列表
+                </button>
+                <button
+                  onClick={() => handleStopRun(activeRun.id)}
+                  className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/25"
+                >
+                  取消排队
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex-1 overflow-hidden">
             {activeTab === 1 && (
               <TabExecutionView
                 runId={activeRun?.id || null}
                 activeCase={activeCase}
                 rawLogs={activeRun?.rawLogs || []}
-                isRunning={isRunning}
+                isRunning={wsHasRunning}
                 onOpenTrace={handleOpenTrace}
                 onRerunCase={handleRerunSingleCase}
               />
@@ -749,7 +1198,7 @@ export default function App() {
             {activeTab === 2 && (
               <TabSummaryView
                 run={activeRun}
-                isRunning={isRunning}
+                isRunning={wsHasRunning}
                 onJumpToCase={(key) => {
                   setSelectedCaseKey(key);
                   setActiveTab(1);
@@ -760,7 +1209,7 @@ export default function App() {
             {activeTab === 3 && (
               <TabResultsView
                 run={activeRun}
-                isRunning={isRunning}
+                isRunning={wsHasRunning}
                 onJumpToCase={(key) => {
                   setSelectedCaseKey(key);
                   setActiveTab(1);
@@ -776,11 +1225,22 @@ export default function App() {
                 onOpenRun={handleSelectHistoryRun}
                 onUpdateLabel={handleUpdateRunLabel}
                 onDeleteRun={handleDeleteRun}
+                onStopRun={handleStopRun}
               />
             )}
           </div>
         </main>
       </div>
+
+      <TaskQueueDrawer
+        open={taskDrawerOpen}
+        tasks={tasks}
+        activeRunId={activeRun?.id || null}
+        activeWorkspaceId={activeWsId}
+        onClose={() => setTaskDrawerOpen(false)}
+        onOpenTask={handleOpenTask}
+        onStopTask={handleStopRun}
+      />
 
       <WorkspaceSwitcherPanel
         open={switcherOpen}

@@ -63,6 +63,17 @@ const wsClients = new Set<WebSocket>();
 wss.on('connection', (socket) => {
   wsClients.add(socket);
   socket.on('close', () => wsClients.delete(socket));
+  try {
+    const initMsg: WsServerMessage = {
+      type: 'tasks:update',
+      runId: '',
+      workspaceId: '',
+      payload: { tasks: runner.listTasks() },
+    };
+    socket.send(JSON.stringify(initMsg));
+  } catch {
+    // ignore
+  }
 });
 
 function broadcast(msg: WsServerMessage): void {
@@ -347,6 +358,11 @@ app.post('/api/workspaces/:id/scan', async (req, res) => {
 });
 
 // Runs management
+app.get('/api/tasks', (req, res) => {
+  const limit = req.query.limit ? Number(req.query.limit) : 12;
+  res.json({ tasks: runner.listTasks(limit) });
+});
+
 app.get('/api/runs', (req, res) => {
   const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
   const limit = req.query.limit ? Number(req.query.limit) : 30;
@@ -375,8 +391,10 @@ app.patch('/api/runs/:runId', (req, res) => {
 
 app.delete('/api/runs/:runId', (req, res) => {
   const live = runner.getLiveRun(req.params.runId);
-  if (live && live.status === 'running') {
-    res.status(409).json({ error: '该记录正在执行中，请先停止后再删除。' });
+  if (live && (live.status === 'running' || live.status === 'queued')) {
+    res.status(409).json({
+      error: live.status === 'queued' ? '该任务正在排队中，请先取消排队后再删除。' : '该记录正在执行中，请先停止后再删除。',
+    });
     return;
   }
   const ok = deleteRunRecord(req.params.runId);
@@ -400,7 +418,8 @@ app.post('/api/workspaces/:id/runs', (req, res) => {
   }
   try {
     const run = runner.startRun(ws, options);
-    res.status(201).json({ run });
+    const queuePosition = runner.getQueuePosition(ws.id, run.id);
+    res.status(201).json({ run, queuePosition });
   } catch (err) {
     res.status(409).json({ error: (err as Error).message });
   }
@@ -444,7 +463,8 @@ app.post('/api/runs/:runId/rerun-failed', (req, res) => {
       targets: failedTargets,
       label: `重跑失败 (${failedTargets.length} 条)`,
     });
-    res.status(201).json({ run });
+    const queuePosition = runner.getQueuePosition(ws.id, run.id);
+    res.status(201).json({ run, queuePosition });
   } catch (err) {
     res.status(409).json({ error: (err as Error).message });
   }

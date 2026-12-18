@@ -739,16 +739,15 @@ export const TabExecutionView: React.FC<Props> = ({
           {onRerunCase && (
             <button
               onClick={() => onRerunCase(activeCase)}
-              disabled={isRunning}
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-              title="按当前运行配置（无头/有头、速度、录制）立即复测本条用例"
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
+              title={
+                isRunning
+                  ? '当前有任务执行中，点击后将把本条用例加入排队队列'
+                  : '按当前运行配置（无头/有头、速度、录制）立即复测本条用例'
+              }
             >
-              {isRunning ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <RotateCcw className="h-3 w-3" />
-              )}
-              复测此用例
+              <RotateCcw className="h-3 w-3" />
+              {isRunning ? '排队复测' : '复测此用例'}
             </button>
           )}
 

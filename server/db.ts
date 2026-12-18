@@ -328,7 +328,7 @@ export function getPreviousCompletedRun(
   const row = db
     .prepare(`
       SELECT run_json FROM test_runs
-      WHERE workspace_id = ? AND id != ? AND status != 'running'
+      WHERE workspace_id = ? AND id != ? AND status NOT IN ('running', 'queued')
       ORDER BY started_at DESC
       LIMIT 1
     `)
@@ -343,7 +343,7 @@ export function getPreviousCompletedRun(
 
 export function markStaleRunningRunsAsStopped(): void {
   const rows = db
-    .prepare("SELECT id, run_json FROM test_runs WHERE status = 'running'")
+    .prepare("SELECT id, run_json FROM test_runs WHERE status IN ('running', 'queued')")
     .all() as { id: string; run_json: string }[];
   const now = new Date().toISOString();
   for (const row of rows) {

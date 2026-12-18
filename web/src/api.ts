@@ -3,6 +3,7 @@ import type {
   RunApiCallsResponse,
   RunListItem,
   RunOptions,
+  TaskQueueItem,
   TestPreset,
   TestRunRecord,
   TraceFramesResponse,
@@ -110,6 +111,8 @@ export const api = {
     request<{ cancelled: boolean; path: string | null; configs: string[] }>('/api/fs/pick-folder', {
       method: 'POST',
     }),
+  listTasks: (limit = 12) =>
+    request<{ tasks: TaskQueueItem[] }>(`/api/tasks?limit=${limit}`),
   listRuns: (workspaceId: string) =>
     request<{ runs: RunListItem[] }>(
       `/api/runs?workspaceId=${encodeURIComponent(workspaceId)}&limit=100`
@@ -126,18 +129,24 @@ export const api = {
       method: 'DELETE',
     }),
   startRun: (workspaceId: string, options: RunOptions) =>
-    request<{ run: TestRunRecord }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/runs`, {
-      method: 'POST',
-      body: JSON.stringify(options),
-    }),
+    request<{ run: TestRunRecord; queuePosition?: number | null }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/runs`,
+      {
+        method: 'POST',
+        body: JSON.stringify(options),
+      }
+    ),
   stopRun: (runId: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, {
       method: 'POST',
     }),
   rerunFailed: (runId: string) =>
-    request<{ run: TestRunRecord }>(`/api/runs/${encodeURIComponent(runId)}/rerun-failed`, {
-      method: 'POST',
-    }),
+    request<{ run: TestRunRecord; queuePosition?: number | null }>(
+      `/api/runs/${encodeURIComponent(runId)}/rerun-failed`,
+      {
+        method: 'POST',
+      }
+    ),
   openTrace: (runId: string, tracePath: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/open-trace`, {
       method: 'POST',

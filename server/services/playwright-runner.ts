@@ -8,6 +8,7 @@ import type {
   RunCaseResult,
   RunOptions,
   StepRecord,
+  TaskQueueItem,
   TestRunRecord,
   Workspace,
   WsServerMessage,
@@ -16,6 +17,7 @@ import {
   getPreviousCompletedRun,
   getRunRecord,
   getWorkspaceScan,
+  listRuns,
   RUNS_DIR,
   saveRunRecord,
   STUDIO_ROOT,
@@ -40,6 +42,12 @@ interface ActiveRunState {
   previousRun: TestRunRecord | null;
   stoppedByUser: boolean;
   artifactCounter: number;
+}
+
+interface QueuedRunItem {
+  run: TestRunRecord;
+  workspace: Workspace;
+  options: RunOptions;
 }
 
 const REPORTER_PATH = path.join(STUDIO_ROOT, 'reporter', 'studio-reporter.cjs');
@@ -80,6 +88,8 @@ function cleanDescribeSuitePath(suitePath: string[]): string[] {
 export class PlaywrightRunnerService {
   private activeRuns = new Map<string, ActiveRunState>(); // runId -> state
   private workspaceLock = new Map<string, string>(); // workspaceId -> runId
+  private queuedRuns = new Map<string, QueuedRunItem>(); // runId -> queued item
+  private workspaceQueues = new Map<string, string[]>(); // workspaceId -> FIFO runId[]
   private broadcast: Broadcaster;
 
   constructor(broadcast: Broadcaster) {
@@ -93,23 +103,135 @@ export class PlaywrightRunnerService {
   }
 
   getLiveRun(runId: string): TestRunRecord | null {
-    return this.activeRuns.get(runId)?.run ?? getRunRecord(runId);
+    return (
+      this.activeRuns.get(runId)?.run ??
+      this.queuedRuns.get(runId)?.run ??
+      getRunRecord(runId)
+    );
+  }
+
+  getQueuePosition(workspaceId: string, runId: string): number | null {
+    const q = this.workspaceQueues.get(workspaceId);
+    if (!q) return null;
+    const idx = q.indexOf(runId);
+    return idx >= 0 ? idx + 1 : null;
+  }
+
+  private toTaskItem(run: TestRunRecord, queuePosition: number | null): TaskQueueItem {
+    const runningCase =
+      run.cases.find((c) => c.status === 'running' && !c.file.includes('.setup.')) ||
+      run.cases.find((c) => c.status === 'running');
+    const latestStep = runningCase
+      ? [...runningCase.steps]
+          .reverse()
+          .find((st) => st.category !== 'hook' && st.displayTitle)
+      : undefined;
+    const completed = run.cases.filter(
+      (c) =>
+        c.status === 'passed' ||
+        c.status === 'failed' ||
+        c.status === 'timedOut' ||
+        c.status === 'skipped' ||
+        c.status === 'interrupted'
+    ).length;
+    const durationMs =
+      run.status === 'running'
+        ? Math.max(0, Date.now() - new Date(run.startedAt).getTime())
+        : run.durationMs || 0;
+
+    return {
+      id: run.id,
+      workspaceId: run.workspaceId,
+      workspaceName: run.workspaceName,
+      configFile: run.configFile,
+      status: run.status,
+      label: run.options.label,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
+      durationMs,
+      queuePosition,
+      total: run.summary.total || run.cases.length,
+      completed,
+      passed: run.summary.passed,
+      failed: run.summary.failed,
+      skipped: run.summary.skipped,
+      running: run.summary.running,
+      passRate: run.summary.passRate,
+      currentCaseKey: runningCase?.caseKey,
+      currentCaseTitle: runningCase?.title,
+      currentStepTitle: latestStep?.displayTitle,
+    };
+  }
+
+  listTasks(recentFinishedLimit = 12): TaskQueueItem[] {
+    const items: TaskQueueItem[] = [];
+    const seen = new Set<string>();
+
+    // 1. All currently running tasks across workspaces (newest first)
+    const activeList = Array.from(this.activeRuns.values()).sort(
+      (a, b) => new Date(b.run.startedAt).getTime() - new Date(a.run.startedAt).getTime()
+    );
+    for (const st of activeList) {
+      seen.add(st.run.id);
+      items.push(this.toTaskItem(st.run, null));
+    }
+
+    // 2. All queued tasks ordered by FIFO queue position per workspace
+    for (const [, queueIds] of this.workspaceQueues.entries()) {
+      queueIds.forEach((qid, idx) => {
+        const qItem = this.queuedRuns.get(qid);
+        if (!qItem || seen.has(qid)) return;
+        seen.add(qid);
+        items.push(this.toTaskItem(qItem.run, idx + 1));
+      });
+    }
+
+    // 3. Recent completed tasks from SQLite
+    if (recentFinishedLimit > 0) {
+      const recent = listRuns(undefined, recentFinishedLimit + seen.size + 4);
+      let addedRecent = 0;
+      for (const r of recent) {
+        if (seen.has(r.id)) continue;
+        if (r.status === 'running' || r.status === 'queued') continue;
+        seen.add(r.id);
+        items.push({
+          id: r.id,
+          workspaceId: r.workspaceId,
+          workspaceName: r.workspaceName,
+          configFile: r.configFile,
+          status: r.status,
+          label: r.label,
+          startedAt: r.startedAt,
+          finishedAt: r.finishedAt,
+          durationMs: r.durationMs,
+          queuePosition: null,
+          total: r.total,
+          completed: Math.min(r.total, r.passed + r.failed + r.skipped),
+          passed: r.passed,
+          failed: r.failed,
+          skipped: r.skipped,
+          running: 0,
+          passRate: r.passRate,
+        });
+        addedRecent += 1;
+        if (addedRecent >= recentFinishedLimit) break;
+      }
+    }
+
+    return items;
+  }
+
+  private broadcastTasks(triggerRunId: string, workspaceId: string): void {
+    this.broadcast({
+      type: 'tasks:update',
+      runId: triggerRunId,
+      workspaceId,
+      payload: { tasks: this.listTasks() },
+    });
   }
 
   startRun(workspace: Workspace, options: RunOptions): TestRunRecord {
-    const existingRunId = this.workspaceLock.get(workspace.id);
-    if (existingRunId && this.activeRuns.has(existingRunId)) {
-      throw new Error('当前工作区已有测试正在执行，请等待完成或先点击停止。');
-    }
-
-    const cliPath = resolvePlaywrightCli(workspace.rootPath);
     const runId = `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const runDir = path.join(RUNS_DIR, runId);
-    const artifactsDir = path.join(runDir, 'artifacts');
-    fs.mkdirSync(artifactsDir, { recursive: true });
-    const eventsFile = path.join(runDir, 'events.ndjson');
-    fs.writeFileSync(eventsFile, '', 'utf8');
-
     const previousRun = getPreviousCompletedRun(workspace.id, runId);
     const startedAt = new Date().toISOString();
 
@@ -145,6 +267,8 @@ export class PlaywrightRunnerService {
       };
     });
 
+    const normalizedOptions: RunOptions = { ...options, targets: normalizedTargets };
+
     const initialCases: RunCaseResult[] = normalizedTargets.map((t) => ({
       id: t.id,
       caseKey: t.caseKey,
@@ -163,20 +287,70 @@ export class PlaywrightRunnerService {
       logs: [],
     }));
 
+    const existingRunId = this.workspaceLock.get(workspace.id);
+    const isBusy = Boolean(existingRunId && this.activeRuns.has(existingRunId));
+
     const run: TestRunRecord = {
       id: runId,
       workspaceId: workspace.id,
       workspaceName: workspace.name,
       configFile: workspace.configFile,
-      status: 'running',
+      status: isBusy ? 'queued' : 'running',
       startedAt,
       finishedAt: null,
       durationMs: 0,
-      options: { ...options, targets: normalizedTargets },
+      options: normalizedOptions,
       cases: initialCases,
       summary: buildRunSummary(workspace.name, initialCases, 0, previousRun, startedAt),
-      rawLogs: [],
+      rawLogs: isBusy
+        ? ['[Studio] 当前工作区已有测试正在执行，本任务已自动加入排队队列，前序任务完成后将自动开始。']
+        : [],
     };
+
+    if (isBusy) {
+      saveRunRecord(run);
+      this.queuedRuns.set(runId, { run, workspace, options: normalizedOptions });
+      const q = this.workspaceQueues.get(workspace.id) || [];
+      q.push(runId);
+      this.workspaceQueues.set(workspace.id, q);
+
+      this.broadcast({
+        type: 'run:update',
+        runId,
+        workspaceId: workspace.id,
+        payload: run,
+      });
+      this.broadcastTasks(runId, workspace.id);
+      return run;
+    }
+
+    return this.launchRun(workspace, run, normalizedOptions);
+  }
+
+  private launchRun(workspace: Workspace, run: TestRunRecord, options: RunOptions): TestRunRecord {
+    const runId = run.id;
+    const cliPath = resolvePlaywrightCli(workspace.rootPath);
+    const runDir = path.join(RUNS_DIR, runId);
+    const artifactsDir = path.join(runDir, 'artifacts');
+    fs.mkdirSync(artifactsDir, { recursive: true });
+    const eventsFile = path.join(runDir, 'events.ndjson');
+    fs.writeFileSync(eventsFile, '', 'utf8');
+
+    const previousRun = getPreviousCompletedRun(workspace.id, runId);
+    const cachedScan = getWorkspaceScan(workspace.id);
+    const normalizedTargets = options.targets;
+
+    run.status = 'running';
+    run.startedAt = new Date().toISOString();
+    run.finishedAt = null;
+    run.durationMs = 0;
+    run.summary = buildRunSummary(
+      workspace.name,
+      run.cases,
+      0,
+      previousRun,
+      run.startedAt
+    );
 
     saveRunRecord(run);
 
@@ -409,11 +583,86 @@ export class PlaywrightRunnerService {
       workspaceId: workspace.id,
       payload: run,
     });
+    this.broadcastTasks(runId, workspace.id);
 
     return run;
   }
 
+  private pumpWorkspaceQueue(workspaceId: string): void {
+    const queue = this.workspaceQueues.get(workspaceId);
+    if (!queue || queue.length === 0) return;
+
+    while (queue.length > 0) {
+      const nextRunId = queue.shift()!;
+      const queued = this.queuedRuns.get(nextRunId);
+      if (!queued) continue;
+      this.queuedRuns.delete(nextRunId);
+      if (queue.length === 0) {
+        this.workspaceQueues.delete(workspaceId);
+      }
+
+      try {
+        queued.run.rawLogs.push('[Studio] 前序任务已完成，开始执行当前排队任务...');
+        this.launchRun(queued.workspace, queued.run, queued.options);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        queued.run.status = 'error';
+        queued.run.finishedAt = new Date().toISOString();
+        queued.run.rawLogs.push(`[Studio Error] 排队任务启动失败：${msg}`);
+        for (const c of queued.run.cases) {
+          c.status = 'failed';
+          c.errorMessage = msg;
+          c.friendlyError = buildFriendlyError(msg);
+        }
+        saveRunRecord(queued.run);
+        this.broadcast({
+          type: 'run:complete',
+          runId: queued.run.id,
+          workspaceId,
+          payload: queued.run,
+        });
+        this.broadcastTasks(queued.run.id, workspaceId);
+      }
+    }
+  }
+
   stopRun(runId: string): boolean {
+    const queued = this.queuedRuns.get(runId);
+    if (queued) {
+      this.queuedRuns.delete(runId);
+      const q = this.workspaceQueues.get(queued.workspace.id);
+      if (q) {
+        const idx = q.indexOf(runId);
+        if (idx >= 0) q.splice(idx, 1);
+        if (q.length === 0) this.workspaceQueues.delete(queued.workspace.id);
+      }
+      queued.run.status = 'stopped';
+      queued.run.finishedAt = new Date().toISOString();
+      queued.run.rawLogs.push('[Studio] 用户已取消该排队任务。');
+      for (const c of queued.run.cases) {
+        if (c.status === 'pending' || c.status === 'running') {
+          c.status = 'interrupted';
+        }
+      }
+      queued.run.summary = buildRunSummary(
+        queued.run.workspaceName,
+        queued.run.cases,
+        0,
+        null,
+        queued.run.startedAt
+      );
+      saveRunRecord(queued.run);
+      this.broadcast({
+        type: 'run:complete',
+        runId: queued.run.id,
+        workspaceId: queued.workspace.id,
+        payload: queued.run,
+      });
+      this.broadcastTasks(queued.run.id, queued.workspace.id);
+      return true;
+    }
+
     const state = this.activeRuns.get(runId);
     if (!state) return false;
     state.stoppedByUser = true;
@@ -760,6 +1009,7 @@ export class PlaywrightRunnerService {
         workspaceId: state.run.workspaceId,
         payload: state.run,
       });
+      this.broadcastTasks(state.run.id, state.run.workspaceId);
     }
   }
 
@@ -824,5 +1074,9 @@ export class PlaywrightRunnerService {
       workspaceId: state.run.workspaceId,
       payload: state.run,
     });
+    this.broadcastTasks(state.run.id, state.run.workspaceId);
+
+    // Automatically launch the next queued run for this workspace, if any
+    this.pumpWorkspaceQueue(state.run.workspaceId);
   }
 }

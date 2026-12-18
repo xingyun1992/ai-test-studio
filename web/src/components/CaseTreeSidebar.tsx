@@ -15,6 +15,7 @@ import {
   ChevronsUpDown,
   FolderTree,
   Layers,
+  ListPlus,
 } from 'lucide-react';
 import type {
   CaseStatus,
@@ -33,6 +34,7 @@ interface Props {
   onSelectCase: (caseKey: string) => void;
   runCaseMap: Map<string, RunCaseResult>;
   isRunning: boolean;
+  queuedCount?: number;
   scanning: boolean;
   onRunSelected: () => void;
   onRunCasesDirect: (targetCases: ScannedTestCase[], label?: string) => void;
@@ -91,6 +93,7 @@ export const CaseTreeSidebar: React.FC<Props> = ({
   onSelectCase,
   runCaseMap,
   isRunning,
+  queuedCount = 0,
   scanning,
   onRunSelected,
   onRunCasesDirect,
@@ -742,13 +745,26 @@ export const CaseTreeSidebar: React.FC<Props> = ({
 
         <div className="flex items-center gap-1.5">
           {isRunning ? (
-            <button
-              onClick={onStopRun}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-500"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-              停止当前测试
-            </button>
+            <>
+              <button
+                onClick={onRunSelected}
+                disabled={checkedIds.size === 0}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-40"
+                title="当前工作区已有任务正在执行，点击可将所选用例加入排队队列，前序完成后自动运行"
+              >
+                <ListPlus className="h-3.5 w-3.5" />
+                加入队列 ({checkedIds.size})
+                {queuedCount > 0 ? ` · 已有${queuedCount}排队` : ''}
+              </button>
+              <button
+                onClick={onStopRun}
+                className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg bg-rose-600 px-2.5 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+                title="停止当前正在执行的测试任务"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                停止
+              </button>
+            </>
           ) : (
             <button
               onClick={onRunSelected}
@@ -760,14 +776,18 @@ export const CaseTreeSidebar: React.FC<Props> = ({
             </button>
           )}
 
-          {failedCount > 0 && !isRunning && (
+          {failedCount > 0 && (
             <button
               onClick={onRerunFailed}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
-              title="只重跑当前运行中失败的用例"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+              title={
+                isRunning
+                  ? '将当前查看结果中的失败用例加入排队队列'
+                  : '只重跑当前运行中失败的用例'
+              }
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              重跑失败
+              {isRunning ? '失败入队' : '重跑失败'}
             </button>
           )}
         </div>
