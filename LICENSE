@@ -1,0 +1,68 @@
+AI Test Studio Dual License (Personal Free / Commercial License)
+Copyright (c) 2026 xingyun1992
+
+===============================================================================
+1. FREE LICENSE FOR PERSONAL & NON-COMMERCIAL USE
+===============================================================================
+
+Permission is hereby granted, free of charge, to any individual ("Personal User")
+obtaining a copy of this software and associated documentation files (the
+"Software"), to use, copy, modify, merge, and distribute the Software strictly
+for personal, educational, academic research, or non-commercial open-source
+purposes, subject to the following conditions:
+
+  a) The above copyright notice and this license notice shall be included in
+     all copies or substantial portions of the Software.
+  b) Any redistribution of modified or unmodified copies must clearly retain
+     attribution to the original project:
+     https://github.com/xingyun1992/ai-test-studio
+  c) You may not remove, obscure, or alter any copyright, license, or author
+     notices contained in the Software.
+
+===============================================================================
+2. COMMERCIAL USE REQUIRES A COMMERCIAL LICENSE
+===============================================================================
+
+A separate written Commercial License from the copyright holder is REQUIRED
+for any commercial use of the Software, including but not limited to:
+
+  a) Use by any for-profit company, enterprise, commercial organization, or
+     team in internal development, QA, CI/CD, or production workflows;
+  b) Integration or embedding of the Software (in whole or in part) into any
+     commercial product, commercial service, or proprietary platform;
+  c) Providing hosting, SaaS, consulting, testing-as-a-service, or paid
+     technical support services based on the Software;
+  d) Reselling, sublicensing, or redistributing the Software for direct or
+     indirect commercial gain.
+
+To inquire about or obtain a Commercial License, please contact the author via:
+  GitHub: https://github.com/xingyun1992/ai-test-studio
+
+===============================================================================
+3. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+===============================================================================
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+中文说明（仅供参考，以本协议条款为准）
+===============================================================================
+
+AI Test Studio 采用「个人免费 + 商业授权」双许可模式：
+
+1. 个人与非商业用途免费：
+   - 个人开发者、学生、科研人员及非商业开源项目可免费使用、学习、修改与分发本软件。
+   - 必须保留原始版权声明、本 LICENSE 文件及原项目出处链接，不得去除作者信息。
+
+2. 企业与商业用途需获取商业授权：
+   - 任何企业、公司、盈利性组织将本软件用于内部研发/测试/质量保障流程，或将本软件集成至商业产品、提供 SaaS/外包/托管服务、进行商业二次分发等，均须事先联系作者获取书面商业授权。
+   - 商业授权咨询：https://github.com/xingyun1992/ai-test-studio
+
+3. 免责声明：
+   - 本软件按“现状”提供，不作任何明示或暗示的担保，作者不对使用本软件所产生的任何直接或间接损失承担责任。

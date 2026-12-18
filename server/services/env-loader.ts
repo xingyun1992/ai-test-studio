@@ -1,0 +1,134 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Workspace, WorkspaceEnvVar } from '../../shared/types.js';
+import { isLikelySecretEnvKey, parseDotEnvText } from '../../shared/env-utils.js';
+
+const ENV_FILE_RE = /^\.env(?:\.[A-Za-z0-9_.-]+)?$/i;
+
+/**
+ * Find `.env*` files in a workspace root directory (sorted with `.env` first, `.env.example`/`.env.sample` last).
+ */
+export function findWorkspaceEnvFiles(rootPath: string): string[] {
+  if (!rootPath || !fs.existsSync(rootPath)) return [];
+  try {
+    const entries = fs.readdirSync(rootPath, { withFileTypes: true });
+    return entries
+      .filter((e) => e.isFile() && ENV_FILE_RE.test(e.name))
+      .map((e) => e.name)
+      .sort((a, b) => {
+        const al = a.toLowerCase();
+        const bl = b.toLowerCase();
+        const aExample = al.includes('example') || al.includes('sample') || al.includes('template');
+        const bExample = bl.includes('example') || bl.includes('sample') || bl.includes('template');
+        if (aExample !== bExample) return aExample ? 1 : -1;
+        if (al === '.env') return -1;
+        if (bl === '.env') return 1;
+        if (al === '.env.local') return -1;
+        if (bl === '.env.local') return 1;
+        return a.localeCompare(b);
+      });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Resolve a relative `.env*` path safely within the workspace root.
+ */
+export function resolveSafeEnvFilePath(rootPath: string, relFile: string): string | null {
+  const trimmed = (relFile || '').trim();
+  if (!trimmed) return null;
+  const resolvedRoot = path.resolve(rootPath);
+  const abs = path.resolve(resolvedRoot, trimmed);
+  const rel = path.relative(resolvedRoot, abs);
+  // Prevent directory traversal outside workspace root
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  return abs;
+}
+
+/**
+ * Read and parse a `.env*` file inside a workspace root.
+ */
+export function readWorkspaceEnvFile(rootPath: string, relFile: string): WorkspaceEnvVar[] {
+  const abs = resolveSafeEnvFilePath(rootPath, relFile);
+  if (!abs || !fs.existsSync(abs)) {
+    throw new Error(`未找到环境变量文件：${relFile}`);
+  }
+  const stat = fs.statSync(abs);
+  if (!stat.isFile()) {
+    throw new Error(`目标路径不是文件：${relFile}`);
+  }
+  const content = fs.readFileSync(abs, 'utf8');
+  return parseDotEnvText(content);
+}
+
+/**
+ * Sanitize and normalize user-provided WorkspaceEnvVar entries before storing or executing.
+ */
+export function sanitizeEnvVars(input: unknown): WorkspaceEnvVar[] {
+  if (!Array.isArray(input)) return [];
+  const out: WorkspaceEnvVar[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Record<string, unknown>;
+    const key = typeof raw.key === 'string' ? raw.key.trim() : '';
+    if (!key) continue;
+    const value = typeof raw.value === 'string' ? raw.value : String(raw.value ?? '');
+    const enabled = raw.enabled === undefined ? true : Boolean(raw.enabled);
+    const secret =
+      typeof raw.secret === 'boolean' ? raw.secret : isLikelySecretEnvKey(key);
+    out.push({ key, value, enabled, secret });
+  }
+  return out;
+}
+
+/**
+ * Build merged runtime environment for scanning or running a workspace.
+ * Precedence (low -> high):
+ *   1. Host process.env
+ *   2. Workspace's selected `.env` file (if configured & exists)
+ *   3. Workspace's enabled custom KV envVars
+ */
+export function buildWorkspaceRuntimeEnv(
+  workspace: Pick<Workspace, 'rootPath' | 'envFile' | 'envVars'>
+): {
+  env: NodeJS.ProcessEnv;
+  loadedFileKeys: string[];
+  customKeys: string[];
+} {
+  const merged: NodeJS.ProcessEnv = { ...process.env };
+  const loadedFileKeys: string[] = [];
+  const customKeys: string[] = [];
+
+  if (workspace.envFile?.trim()) {
+    const abs = resolveSafeEnvFilePath(workspace.rootPath, workspace.envFile);
+    if (abs && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      try {
+        const parsed = parseDotEnvText(fs.readFileSync(abs, 'utf8'));
+        for (const item of parsed) {
+          if (item.enabled && item.key) {
+            merged[item.key] = item.value;
+            loadedFileKeys.push(item.key);
+          }
+        }
+      } catch {
+        // Ignore unreadable .env file to avoid crashing runner unexpectedly
+      }
+    }
+  }
+
+  for (const item of workspace.envVars || []) {
+    const key = item.key?.trim();
+    if (!key || !item.enabled) continue;
+    merged[key] = item.value ?? '';
+    customKeys.push(key);
+  }
+
+  return {
+    env: merged,
+    loadedFileKeys,
+    customKeys,
+  };
+}

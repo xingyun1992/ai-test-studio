@@ -1,0 +1,59 @@
+{
+  "name": "ai-test-studio",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "xingyun1992",
+  "description": "Local multi-workspace Playwright visual test workbench with Chinese steps, HD DOM replay, grey-box API audit, and one-click HTML/Markdown export",
+  "homepage": "https://github.com/xingyun1992/ai-test-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xingyun1992/ai-test-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xingyun1992/ai-test-studio/issues"
+  },
+  "keywords": [
+    "playwright",
+    "e2e",
+    "testing",
+    "test-runner",
+    "qa",
+    "trace-viewer",
+    "visual-testing",
+    "workbench"
+  ],
+  "scripts": {
+    "dev:server": "tsx watch server/index.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run build:web && npm run build:server",
+    "start": "node dist/server/index.js",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p web/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "ws": "^8.18.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/adm-zip": "^0.5.7",
+    "@types/cors": "^2.8.18",
+    "@types/express": "^5.0.2",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.4",
+    "@types/react-dom": "^19.1.4",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.5.0",
+    "tailwindcss": "^4.1.7",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
