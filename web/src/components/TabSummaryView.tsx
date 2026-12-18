@@ -10,13 +10,16 @@ import {
   CheckCircle2,
   XCircle,
   ShieldCheck,
+  RotateCcw,
 } from 'lucide-react';
 import type { RunCaseResult, TestRunRecord } from '@shared/types';
 import { formatDuration } from '../api';
 
 interface Props {
   run: TestRunRecord | null;
+  isRunning?: boolean;
   onJumpToCase: (caseKey: string) => void;
+  onRerunCase?: (target: RunCaseResult) => void;
 }
 
 function buildRichCopyText(
@@ -64,7 +67,12 @@ function buildRichCopyText(
   return lines.join('\n');
 }
 
-export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
+export const TabSummaryView: React.FC<Props> = ({
+  run,
+  isRunning = false,
+  onJumpToCase,
+  onRerunCase,
+}) => {
   const [copied, setCopied] = useState(false);
 
   const { businessCases, setupCases, bizStats, richConclusion, copyText } = useMemo(() => {
@@ -104,8 +112,16 @@ export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
     if (displayBiz.length === 0) {
       conclusionLines.push('本次暂无业务用例执行记录。');
     } else {
+      const outcomeLabel =
+        failed > 0
+          ? `，失败 ${failed} 条${skipped > 0 ? `，跳过 ${skipped} 条` : ''}`
+          : passed === 0
+          ? `，均未实际执行（跳过 ${skipped} 条）`
+          : skipped > 0
+          ? `，跳过 ${skipped} 条`
+          : '，全部通过';
       conclusionLines.push(
-        `本次重点验证了「${featureNames.slice(0, 3).join('」「')}${featureNames.length > 3 ? '」等' : '」'}共 ${displayBiz.length} 条业务用例，通过 ${passed} 条（通过率 ${passRate}%）${failed > 0 ? `，失败 ${failed} 条` : '，全部通过'}，总耗时 ${formatDuration(run.summary.durationMs)}。`
+        `本次重点验证了「${featureNames.slice(0, 3).join('」「')}${featureNames.length > 3 ? '」等' : '」'}共 ${displayBiz.length} 条业务用例，通过 ${passed} 条（通过率 ${passRate}%）${outcomeLabel}，总耗时 ${formatDuration(run.summary.durationMs)}。`
       );
       if (displayBiz.length === 1 && displayBiz[0].businessDoc) {
         const d = displayBiz[0].businessDoc;
@@ -118,6 +134,11 @@ export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
         if (d.verifiedChecks.length > 0) {
           conclusionLines.push(
             `• 关键验证：已完成 ${d.verifiedChecks.length} 项核心业务断言（含页面交互、数据落库与灰盒无报错监控）。`
+          );
+        }
+        if (displayBiz[0].friendlyError || displayBiz[0].errorMessage) {
+          conclusionLines.push(
+            `• 失败原因：${displayBiz[0].friendlyError || displayBiz[0].errorMessage}`
           );
         }
       } else if (failed > 0) {
@@ -173,7 +194,7 @@ export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
 
   return (
     <div className="h-full overflow-y-auto p-5">
-      <div className="mx-auto max-w-5xl space-y-4">
+      <div className="w-full space-y-4">
         {/* KPI Row (Focused on Business Cases) */}
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5">
@@ -217,7 +238,11 @@ export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
               )}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500">
-              {bizStats.failed === 0 ? '本次回归无阻塞缺陷' : '可切到 Tab 3 查看报错详情'}
+              {bizStats.failed > 0
+                ? '可切到 Tab 3 查看报错详情'
+                : bizStats.passed === 0 && bizStats.skipped > 0
+                ? '用例未实际执行，请查看原始日志'
+                : '本次回归无阻塞缺陷'}
             </div>
           </div>
 
@@ -326,6 +351,16 @@ export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
                     <span className="font-mono text-xs text-slate-400">
                       {formatDuration(c.durationMs)}
                     </span>
+                    {onRerunCase && (
+                      <button
+                        onClick={() => onRerunCase(c)}
+                        disabled={isRunning}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                        title="按当前运行配置复测本条用例"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> 复测
+                      </button>
+                    )}
                     <button
                       onClick={() => onJumpToCase(c.caseKey)}
                       className="inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-xs font-medium text-blue-300 hover:bg-blue-500/25"
@@ -408,10 +443,28 @@ export const TabSummaryView: React.FC<Props> = ({ run, onJumpToCase }) => {
                     </div>
                   )}
 
-                  {c.friendlyError && (
-                    <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
-                      <strong>失败原因：</strong>
-                      {c.friendlyError}
+                  {(doc?.failureDiagnosis || c.friendlyError) && (
+                    <div className="space-y-1.5 rounded-lg border border-rose-500/40 bg-rose-950/45 px-3 py-2.5 text-xs text-rose-100">
+                      <div className="flex flex-wrap items-center gap-2 font-semibold">
+                        {doc?.failureDiagnosis?.category && (
+                          <span className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[10.5px] text-rose-200">
+                            {doc.failureDiagnosis.category}
+                          </span>
+                        )}
+                        <span>{doc?.failureDiagnosis?.headline || c.friendlyError}</span>
+                      </div>
+                      {doc?.failureDiagnosis?.actual && (
+                        <div className="text-[11.5px] text-rose-200/90">
+                          <span className="text-rose-300">实际现场：</span>
+                          {doc.failureDiagnosis.actual}
+                        </div>
+                      )}
+                      {doc?.failureDiagnosis?.suggestions?.[0] && (
+                        <div className="text-[11.5px] text-amber-200/95">
+                          <span className="text-amber-300">排查建议：</span>
+                          {doc.failureDiagnosis.suggestions[0]}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

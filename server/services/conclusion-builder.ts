@@ -95,9 +95,13 @@ export function buildRunSummary(
     lines.push(
       `测试正在执行中：共 ${total} 条用例，已完成 ${passed + failed + skipped} 条（通过 ${passed} / 失败 ${failed}），当前耗时 ${formatDuration(durationMs)}。`
     );
+  } else if (failed === 0 && passed === 0) {
+    lines.push(
+      `本次共选取 ${moduleBreakdown.length} 个模块、${total} 条用例，均未实际执行（跳过 ${skipped} 条），总耗时 ${formatDuration(durationMs)}，请检查运行日志或筛选条件。`
+    );
   } else if (failed === 0) {
     lines.push(
-      `本次共回归 ${moduleBreakdown.length} 个模块、${total} 条用例，全部通过（通过率 ${passRate}%），总耗时 ${formatDuration(durationMs)}，未发现前端报错或异常接口。`
+      `本次共回归 ${moduleBreakdown.length} 个模块、${total} 条用例，通过 ${passed} 条${skipped > 0 ? `、跳过 ${skipped} 条` : '，全部通过'}（通过率 ${passRate}%），总耗时 ${formatDuration(durationMs)}，未发现前端报错或异常接口。`
     );
   } else {
     lines.push(

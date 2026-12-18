@@ -43,6 +43,39 @@ interface ActiveRunState {
 }
 
 const REPORTER_PATH = path.join(STUDIO_ROOT, 'reporter', 'studio-reporter.cjs');
+const SPEC_FILE_RE = /\.(spec|test|setup)\.(ts|js|mjs|cjs)$/i;
+
+function escapeRegExp(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizePosix(p: string): string {
+  return (p || '').trim().replace(/\\/g, '/');
+}
+
+function resolveFallbackSpecFile(
+  workspaceRoot: string,
+  candidateRaw: string,
+  testDirs: string[]
+): string | null {
+  const cleaned = normalizePosix(candidateRaw);
+  if (!cleaned) return null;
+  const bases = [...testDirs, workspaceRoot];
+  for (const base of bases) {
+    const abs = path.resolve(base, cleaned);
+    if (fs.existsSync(abs)) {
+      return path.relative(workspaceRoot, abs).replace(/\\/g, '/');
+    }
+  }
+  return null;
+}
+
+function cleanDescribeSuitePath(suitePath: string[]): string[] {
+  return (suitePath || []).filter((s) => {
+    const trimmed = (s || '').trim();
+    return Boolean(trimmed) && !SPEC_FILE_RE.test(trimmed);
+  });
+}
 
 export class PlaywrightRunnerService {
   private activeRuns = new Map<string, ActiveRunState>(); // runId -> state
@@ -80,11 +113,44 @@ export class PlaywrightRunnerService {
     const previousRun = getPreviousCompletedRun(workspace.id, runId);
     const startedAt = new Date().toISOString();
 
-    const initialCases: RunCaseResult[] = options.targets.map((t) => ({
+    const cachedScan = getWorkspaceScan(workspace.id);
+    const scanTestDirs = (cachedScan?.projects || [])
+      .map((p) => (p.testDir ? path.resolve(workspace.rootPath, p.testDir) : ''))
+      .filter(Boolean);
+
+    // Normalize targets (also repairs legacy targets whose file pointed to a helper instead of the .spec entry)
+    const normalizedTargets = options.targets.map((t) => {
+      let file = normalizePosix(t.file);
+      let sourceFile = t.sourceFile ? normalizePosix(t.sourceFile) : undefined;
+      let suitePath = t.suitePath || [];
+
+      if (!SPEC_FILE_RE.test(file) && suitePath[0] && SPEC_FILE_RE.test(suitePath[0])) {
+        const resolved = resolveFallbackSpecFile(workspace.rootPath, suitePath[0], scanTestDirs);
+        if (resolved) {
+          sourceFile = sourceFile || file;
+          file = resolved;
+          suitePath = suitePath.slice(1);
+        }
+      }
+
+      const normProj = (t.projectName || '').trim();
+      const caseKey = `${normProj || 'default'}::${file}::${t.title}`;
+      return {
+        ...t,
+        projectName: normProj,
+        file,
+        ...(sourceFile && sourceFile !== file ? { sourceFile } : { sourceFile: undefined }),
+        suitePath,
+        caseKey,
+      };
+    });
+
+    const initialCases: RunCaseResult[] = normalizedTargets.map((t) => ({
       id: t.id,
       caseKey: t.caseKey,
       projectName: t.projectName,
       file: t.file,
+      ...(t.sourceFile ? { sourceFile: t.sourceFile } : {}),
       line: t.line,
       title: t.title,
       suitePath: t.suitePath,
@@ -106,7 +172,7 @@ export class PlaywrightRunnerService {
       startedAt,
       finishedAt: null,
       durationMs: 0,
-      options,
+      options: { ...options, targets: normalizedTargets },
       cases: initialCases,
       summary: buildRunSummary(workspace.name, initialCases, 0, previousRun, startedAt),
       rawLogs: [],
@@ -130,15 +196,14 @@ export class PlaywrightRunnerService {
       args.push(`--workers=${options.workers}`);
     }
 
-    // Add selected projects & file:line filters
+    // Add selected projects & file / grep filters
     // Omit --project when the Playwright config has no named projects (prevents `--project=default` errors)
-    const cachedScan = getWorkspaceScan(workspace.id);
     const knownNamedProjects = new Set(
       (cachedScan?.projects || []).map((p) => (p.name || '').trim()).filter(Boolean)
     );
     const uniqueProjects = Array.from(
       new Set(
-        options.targets
+        normalizedTargets
           .map((t) => (t.projectName || '').trim())
           .filter((p) => {
             if (!p) return false;
@@ -153,18 +218,110 @@ export class PlaywrightRunnerService {
       args.push(`--project=${p}`);
     }
 
-    // Pass normalized posix file:line targets so Windows backslashes aren't treated as regex escapes
-    const targetSpecs = Array.from(
-      new Set(
-        options.targets
-          .filter((t) => t.file)
-          .map((t) => {
-            const posixFile = t.file.replace(/\\/g, '/');
-            return t.line > 0 ? `${posixFile}:${t.line}` : posixFile;
-          })
-      )
-    );
-    args.push(...targetSpecs);
+    // Count how many scanned cases share the same (project, file, line) to detect loop-generated tests
+    const lineCounts = new Map<string, number>();
+    const scannedCaseKeysByFile = new Map<string, Set<string>>();
+    const uniqueProjectSet = new Set(uniqueProjects);
+    for (const sc of cachedScan?.cases || []) {
+      const scProj = (sc.projectName || '').trim();
+      const scFile = normalizePosix(sc.file);
+      const lineKey = `${scProj}::${scFile}::${sc.line}`;
+      lineCounts.set(lineKey, (lineCounts.get(lineKey) || 0) + 1);
+      if (uniqueProjectSet.size === 0 || uniqueProjectSet.has(scProj)) {
+        if (!scannedCaseKeysByFile.has(scFile)) {
+          scannedCaseKeysByFile.set(scFile, new Set());
+        }
+        scannedCaseKeysByFile.get(scFile)!.add(sc.caseKey);
+      }
+    }
+
+    const isLineAddressable = (t: (typeof normalizedTargets)[number]): boolean => {
+      if (!t.file || t.line <= 0) return false;
+      // Helper-registered tests have line numbers in sourceFile, not in the .spec entry file
+      if (t.sourceFile && t.sourceFile !== t.file) return false;
+      // Multiple tests sharing the same file:line (e.g., for-loop inside .spec.ts) cannot be isolated by line
+      const lineKey = `${t.projectName}::${t.file}::${t.line}`;
+      if ((lineCounts.get(lineKey) || 0) > 1) return false;
+      return true;
+    };
+
+    const selectedCaseKeysByFile = new Map<string, Set<string>>();
+    for (const t of normalizedTargets) {
+      if (!t.file) continue;
+      if (!selectedCaseKeysByFile.has(t.file)) {
+        selectedCaseKeysByFile.set(t.file, new Set());
+      }
+      selectedCaseKeysByFile.get(t.file)!.add(t.caseKey);
+    }
+
+    const isFullFileSelected = (file: string): boolean => {
+      const scannedSet = scannedCaseKeysByFile.get(file);
+      const selectedSet = selectedCaseKeysByFile.get(file);
+      if (!scannedSet || scannedSet.size === 0 || !selectedSet) return false;
+      for (const key of scannedSet) {
+        if (!selectedSet.has(key)) return false;
+      }
+      return true;
+    };
+
+    const uniqueFiles = Array.from(new Set(normalizedTargets.map((t) => t.file).filter(Boolean)));
+    const allLineAddressable = normalizedTargets.every(isLineAddressable);
+    const allFilesFullySelected =
+      uniqueFiles.length > 0 && uniqueFiles.every((f) => isFullFileSelected(f));
+
+    if (allLineAddressable) {
+      // Fast path: every target has a unique line in its own .spec file
+      const targetSpecs = Array.from(
+        new Set(
+          normalizedTargets
+            .filter((t) => t.file)
+            .map((t) => `${t.file}:${t.line}`)
+        )
+      );
+      args.push(...targetSpecs);
+    } else if (allFilesFullySelected) {
+      // Every selected file has all of its cases checked: pass clean spec file paths without --grep
+      args.push(...uniqueFiles);
+    } else {
+      // At least one helper/loop-generated target is partially selected:
+      // pass the real .spec entry files + --grep covering every selected target
+      const grepPatterns: string[] = [];
+      const basenameCounts = new Map<string, number>();
+      for (const f of uniqueFiles) {
+        const base = path.posix.basename(f);
+        basenameCounts.set(base, (basenameCounts.get(base) || 0) + 1);
+      }
+
+      const fullFilesHandled = new Set<string>();
+      for (const f of uniqueFiles) {
+        if (isFullFileSelected(f) && (selectedCaseKeysByFile.get(f)?.size || 0) > 5) {
+          const base = path.posix.basename(f);
+          const patternPart =
+            (basenameCounts.get(base) || 0) === 1
+              ? escapeRegExp(base)
+              : f.split('/').slice(-2).map(escapeRegExp).join('[\\\\/]');
+          grepPatterns.push(`(?:^|[\\\\/])${patternPart}\\s`);
+          fullFilesHandled.add(f);
+        }
+      }
+
+      for (const t of normalizedTargets) {
+        if (fullFilesHandled.has(t.file)) continue;
+        const describes = cleanDescribeSuitePath(t.suitePath);
+        const fullTitle = [...describes, t.title].filter(Boolean).join(' ');
+        if (fullTitle) {
+          grepPatterns.push(`(?:^|\\s)${escapeRegExp(fullTitle)}(?:$| @)`);
+        }
+      }
+
+      const uniquePatterns = Array.from(new Set(grepPatterns));
+      if (uniquePatterns.length > 0) {
+        const grepExpr =
+          uniquePatterns.length === 1 ? uniquePatterns[0] : `(?:${uniquePatterns.join('|')})`;
+        args.push('--grep', grepExpr);
+      }
+      args.push(...uniqueFiles);
+    }
 
     const { env: workspaceEnv, loadedFileKeys, customKeys } = buildWorkspaceRuntimeEnv(workspace);
     const env: NodeJS.ProcessEnv = {
@@ -295,6 +452,7 @@ export class PlaywrightRunnerService {
       caseKey: string;
       projectName: string;
       file: string;
+      sourceFile?: string;
       line: number;
       title: string;
       suitePath: string[];
@@ -304,11 +462,12 @@ export class PlaywrightRunnerService {
       const trimmed = (p || '').trim();
       return trimmed === 'default' ? '' : trimmed;
     };
+    const metaFile = normalizePosix(meta.file);
     let found = state.run.cases.find(
       (c) =>
         c.id === meta.testId ||
         c.caseKey === meta.caseKey ||
-        (c.file === meta.file &&
+        (normalizePosix(c.file) === metaFile &&
           c.title === meta.title &&
           normProject(c.projectName) === normProject(meta.projectName))
     );
@@ -317,7 +476,8 @@ export class PlaywrightRunnerService {
         id: meta.testId,
         caseKey: meta.caseKey,
         projectName: meta.projectName,
-        file: meta.file,
+        file: metaFile,
+        ...(meta.sourceFile ? { sourceFile: normalizePosix(meta.sourceFile) } : {}),
         line: meta.line,
         title: meta.title,
         suitePath: meta.suitePath || [],
@@ -332,6 +492,7 @@ export class PlaywrightRunnerService {
       state.run.cases.push(found);
     } else {
       found.id = meta.testId;
+      if (meta.sourceFile) found.sourceFile = normalizePosix(meta.sourceFile);
       if (meta.suitePath?.length) found.suitePath = meta.suitePath;
     }
     return found;
@@ -426,6 +587,7 @@ export class PlaywrightRunnerService {
             caseKey: String(t.caseKey),
             projectName: String(t.projectName),
             file: String(t.file),
+            sourceFile: t.sourceFile ? String(t.sourceFile) : undefined,
             line: Number(t.line || 0),
             title: String(t.title),
             suitePath: Array.isArray(t.suitePath) ? t.suitePath.map(String) : [],
@@ -439,6 +601,7 @@ export class PlaywrightRunnerService {
           caseKey: String(t.caseKey),
           projectName: String(t.projectName),
           file: String(t.file),
+          sourceFile: t.sourceFile ? String(t.sourceFile) : undefined,
           line: Number(t.line || 0),
           title: String(t.title),
           suitePath: Array.isArray(t.suitePath) ? t.suitePath.map(String) : [],
@@ -499,6 +662,7 @@ export class PlaywrightRunnerService {
           caseKey: String(t.caseKey),
           projectName: String(t.projectName),
           file: String(t.file),
+          sourceFile: t.sourceFile ? String(t.sourceFile) : undefined,
           line: Number(t.line || 0),
           title: String(t.title),
           suitePath: Array.isArray(t.suitePath) ? t.suitePath.map(String) : [],
@@ -603,10 +767,33 @@ export class PlaywrightRunnerService {
     clearInterval(state.pollTimer);
     if (!this.activeRuns.has(state.run.id)) return;
 
-    // Any cases that stayed pending/running when stopped
-    for (const c of state.run.cases) {
-      if (c.status === 'running' || c.status === 'pending') {
-        c.status = state.stoppedByUser ? 'interrupted' : 'skipped';
+    // If Playwright exited with an error before executing any case (e.g. "Error: No tests found."
+    // or config/webServer startup failure), surface the failure on the pending cases instead of hiding them as skipped.
+    const noCaseExecuted =
+      state.run.cases.length > 0 && state.run.cases.every((c) => c.status === 'pending');
+    const isStartupFailure =
+      !state.stoppedByUser &&
+      noCaseExecuted &&
+      (finalStatus === 'failed' || finalStatus === 'error');
+
+    if (isStartupFailure) {
+      const meaningfulLogs = state.run.rawLogs.filter(
+        (l) => l.trim() && !l.startsWith('[Studio] 已注入工作区环境变量')
+      );
+      const rawError =
+        meaningfulLogs.slice(0, 8).join('\n') || 'Playwright 进程异常退出，未能启动测试用例。';
+      const friendly = buildFriendlyError(rawError);
+      for (const c of state.run.cases) {
+        c.status = 'failed';
+        c.errorMessage = rawError;
+        c.friendlyError = friendly;
+      }
+    } else {
+      // Any cases that stayed pending/running when stopped
+      for (const c of state.run.cases) {
+        if (c.status === 'running' || c.status === 'pending') {
+          c.status = state.stoppedByUser ? 'interrupted' : 'skipped';
+        }
       }
     }
 

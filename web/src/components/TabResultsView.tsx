@@ -17,6 +17,11 @@ import {
   ChevronDown,
   ChevronRight,
   Sparkles,
+  Play,
+  Lightbulb,
+  MapPin,
+  Camera,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   ApiCallRecord,
@@ -25,11 +30,14 @@ import type {
   TestRunRecord,
 } from '@shared/types';
 import { formatDuration } from '../api';
+import { ApiReplayPanel } from './ApiReplayPanel';
 
 interface Props {
   run: TestRunRecord | null;
+  isRunning?: boolean;
   onJumpToCase: (caseKey: string) => void;
   onOpenTrace: (tracePath: string) => void;
+  onRerunCase?: (target: RunCaseResult) => void;
 }
 
 function buildDirectSnapshotUrl(m: CaseMilestoneSnapshot): string {
@@ -198,10 +206,39 @@ const HdDomLightbox: React.FC<{
   );
 };
 
-export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace }) => {
+export const TabResultsView: React.FC<Props> = ({
+  run,
+  isRunning = false,
+  onJumpToCase,
+  onOpenTrace,
+  onRerunCase,
+}) => {
   const [filter, setFilter] = useState<'all' | 'failed' | 'newFailed' | 'passed'>('all');
   const [activeMilestone, setActiveMilestone] = useState<CaseMilestoneSnapshot | null>(null);
+  const [activeImageLightbox, setActiveImageLightbox] = useState<{ url: string; title: string } | null>(null);
   const [expandedApiCases, setExpandedApiCases] = useState<Set<string>>(new Set());
+
+  // API Request Sequential Replay panel state
+  const [apiReplayExpanded, setApiReplayExpanded] = useState(true);
+  const [apiReplayFullscreen, setApiReplayFullscreen] = useState(false);
+  const [apiReplayCaseId, setApiReplayCaseId] = useState<string | null>(null);
+  const [apiReplayFocusId, setApiReplayFocusId] = useState<string | null>(null);
+  const [apiReplayFocusNonce, setApiReplayFocusNonce] = useState(0);
+  const apiReplayAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  const openApiReplay = (opts?: { caseId?: string | null; callId?: string | null; fullscreen?: boolean }) => {
+    setApiReplayCaseId(opts?.caseId ?? null);
+    setApiReplayFocusId(opts?.callId ?? null);
+    setApiReplayFocusNonce((n) => n + 1);
+    setApiReplayExpanded(true);
+    if (opts?.fullscreen) {
+      setApiReplayFullscreen(true);
+    } else {
+      window.setTimeout(() => {
+        apiReplayAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
+    }
+  };
 
   // Hidden preloader iframe so Playwright SW loads trace zips once before HD milestone cards render
   const preloaderRef = useRef<HTMLIFrameElement | null>(null);
@@ -421,7 +458,7 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
 
       {/* Main Professional Report Body */}
       <div className="flex-1 overflow-y-auto p-5">
-        <div className="mx-auto max-w-6xl space-y-4">
+        <div className="w-full space-y-4">
           {/* 1. Executive Quality Gate & Grey-box Audit Header */}
           <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
@@ -462,10 +499,18 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
                 </div>
               </div>
 
-              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <button
+                type="button"
+                onClick={() => openApiReplay({ caseId: null, callId: null })}
+                className="group rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-left transition hover:border-blue-500/60 hover:bg-slate-900/80"
+                title="点击查看并按顺序回放全部后端接口请求与响应"
+              >
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
                   <span>灰盒后端接口审计</span>
-                  <Activity className="h-3.5 w-3.5 text-blue-400" />
+                  <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-300 transition group-hover:bg-blue-500/25">
+                    <Play className="h-2.5 w-2.5" />
+                    回放
+                  </span>
                 </div>
                 <div className="mt-1 flex items-baseline gap-2">
                   <span className="text-xl font-bold text-slate-100">{auditOverview.apiCount}</span>
@@ -478,7 +523,7 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
                     <span className="text-rose-400">✖ 发现 {auditOverview.failedApiCount} 个异常接口</span>
                   )}
                 </div>
-              </div>
+              </button>
 
               <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
@@ -524,17 +569,35 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
             {/* Slowest APIs Performance Watchlist */}
             {auditOverview.slowestApis.length > 0 && (
               <div className="mt-3 rounded-lg border border-slate-800/80 bg-slate-950/60 px-3.5 py-2.5">
-                <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-slate-300">
-                  <span>⚡ 本次测试最慢业务接口 Top {auditOverview.slowestApis.length}（性能观测）</span>
-                  <span className="font-normal text-slate-500">&gt; 500ms 标黄提示</span>
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+                  <span>⚡ 本次测试最慢业务接口 Top {auditOverview.slowestApis.length}（性能观测 · 点击定位回放）</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-normal text-slate-500">&gt; 500ms 标黄提示</span>
+                    <button
+                      type="button"
+                      onClick={() => openApiReplay({ caseId: null, callId: null })}
+                      className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-2 py-0.5 text-[10.5px] font-medium text-blue-300 hover:bg-blue-500/25"
+                    >
+                      <Activity className="h-3 w-3" />
+                      顺序回放全部 ({auditOverview.apiCount})
+                    </button>
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
-                  {auditOverview.slowestApis.slice(0, 4).map((api, idx) => (
-                    <div
-                      key={`${api.path}-${idx}`}
-                      className="flex items-center justify-between gap-2 rounded bg-slate-900/90 px-2.5 py-1 text-[11px]"
+                  {auditOverview.slowestApis.map((api, idx) => (
+                    <button
+                      type="button"
+                      key={`${api.id || api.path}-${idx}`}
+                      onClick={() => openApiReplay({ caseId: null, callId: api.id ?? null })}
+                      className="flex w-full items-center justify-between gap-2 rounded border border-transparent bg-slate-900/90 px-2.5 py-1 text-left text-[11px] transition hover:border-blue-500/50 hover:bg-slate-800/90"
+                      title="点击在下方接口回放面板中查看该次请求的完整入参、响应与调用顺序"
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
+                        {api.seq && (
+                          <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 font-mono text-[9.5px] text-slate-400">
+                            #{String(api.seq).padStart(2, '0')}
+                          </span>
+                        )}
                         <span className="shrink-0 rounded bg-blue-500/20 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-blue-300">
                           {api.method}
                         </span>
@@ -558,9 +621,27 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
                           {api.timeMs}ms
                         </span>
                       </div>
-                    </div>
+                    </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* Sequential API Request & Response Replay Workbench */}
+            {auditOverview.apiCount > 0 && (
+              <div ref={apiReplayAnchorRef}>
+                <ApiReplayPanel
+                  runId={run.id}
+                  initialCaseId={apiReplayCaseId}
+                  focusCallId={apiReplayFocusId}
+                  focusNonce={apiReplayFocusNonce}
+                  expanded={apiReplayExpanded}
+                  onToggleExpanded={() => setApiReplayExpanded((v) => !v)}
+                  fullscreen={apiReplayFullscreen}
+                  onToggleFullscreen={() => setApiReplayFullscreen((v) => !v)}
+                  totalHint={auditOverview.apiCount}
+                  failedHint={auditOverview.failedApiCount}
+                />
               </div>
             )}
           </div>
@@ -635,13 +716,28 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
 
                     <div className="flex shrink-0 items-center gap-2 text-xs">
                       {audit && (
-                        <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10.5px] text-slate-300">
+                        <button
+                          type="button"
+                          onClick={() => openApiReplay({ caseId: c.id, callId: null, fullscreen: true })}
+                          className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10.5px] text-slate-300 transition hover:bg-blue-500/20 hover:text-blue-200"
+                          title="点击全屏回放本用例的全部接口请求与响应"
+                        >
                           接口 {audit.apiCount} 次 · 异常 {audit.failedApiCount}
-                        </span>
+                        </button>
                       )}
                       <span className="font-mono text-slate-400">
                         {formatDuration(c.durationMs)}
                       </span>
+                      {onRerunCase && (
+                        <button
+                          onClick={() => onRerunCase(c)}
+                          disabled={isRunning}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                          title="按当前运行配置复测本条用例"
+                        >
+                          <RotateCcw className="h-3 w-3" /> 复测
+                        </button>
+                      )}
                       <button
                         onClick={() => onJumpToCase(c.caseKey)}
                         className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
@@ -661,6 +757,185 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
 
                   {/* Card Body */}
                   <div className="space-y-3.5 p-4 text-xs">
+                    {/* Human-readable Failure Diagnosis Panel (Shown FIRST for failed cases) */}
+                    {(doc?.failureDiagnosis || c.friendlyError || c.errorMessage) && (() => {
+                      const diag = doc?.failureDiagnosis;
+                      return (
+                        <div className="overflow-hidden rounded-xl border border-rose-500/45 bg-rose-950/35">
+                          {/* Diagnosis Headline Bar */}
+                          <div className="flex flex-wrap items-start gap-2.5 border-b border-rose-500/25 bg-rose-950/60 px-3.5 py-2.5">
+                            <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-md bg-rose-500/25 px-2 py-0.5 text-[11px] font-semibold text-rose-200">
+                              <AlertCircle className="h-3.5 w-3.5 text-rose-300" />
+                              {diag?.category || '失败原因'}
+                            </span>
+                            <div className="min-w-0 flex-1 text-[13px] font-semibold leading-snug text-rose-100">
+                              {diag?.headline || c.friendlyError || c.errorMessage}
+                            </div>
+                          </div>
+
+                          <div
+                            className={`grid grid-cols-1 gap-3.5 p-3.5 ${
+                              diag?.failureScreenshotUrl ? 'xl:grid-cols-12' : ''
+                            }`}
+                          >
+                            {/* Left: Expected vs Actual + Step Timeline + Suggestions */}
+                            <div
+                              className={`space-y-3 ${
+                                diag?.failureScreenshotUrl ? 'xl:col-span-8' : ''
+                              }`}
+                            >
+                              {diag && (
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                  <div className="rounded-lg border border-slate-800/90 bg-slate-950/75 p-2.5">
+                                    <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-emerald-300/90">
+                                      期望结果
+                                    </div>
+                                    <div className="leading-relaxed text-slate-200">
+                                      {diag.expected}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg border border-rose-500/30 bg-slate-950/75 p-2.5">
+                                    <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-rose-300">
+                                      实际现场
+                                    </div>
+                                    <div className="leading-relaxed text-rose-100/95">
+                                      {diag.actual}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Step-by-Step Timeline Leading Into Failure */}
+                              {diag && diag.timeline.length > 0 && (
+                                <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 p-2.5">
+                                  <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                                    <MapPin className="h-3.5 w-3.5 text-rose-400" />
+                                    <span>失败前关键操作回溯（卡在哪一步）</span>
+                                  </div>
+                                  <ol className="space-y-1.5">
+                                    {diag.timeline.map((step, idx) => (
+                                      <li
+                                        key={idx}
+                                        className={`flex items-start justify-between gap-2 rounded-md px-2 py-1 text-[11.5px] ${
+                                          step.status === 'failed'
+                                            ? 'border border-rose-500/40 bg-rose-500/15 font-semibold text-rose-100'
+                                            : 'bg-slate-900/70 text-slate-300'
+                                        }`}
+                                      >
+                                        <div className="flex min-w-0 items-start gap-2">
+                                          {step.status === 'failed' ? (
+                                            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                                          ) : (
+                                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                          )}
+                                          <span className="break-words">{step.text}</span>
+                                        </div>
+                                        <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                          {formatDuration(step.durationMs)}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ol>
+                                </div>
+                              )}
+
+                              {/* Actionable Troubleshooting Suggestions */}
+                              {diag && diag.suggestions.length > 0 && (
+                                <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 p-2.5">
+                                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-amber-200">
+                                    <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
+                                    <span>排查建议</span>
+                                  </div>
+                                  <ul className="space-y-1 text-[11.5px] leading-relaxed text-amber-100/90">
+                                    {diag.suggestions.map((tip, idx) => (
+                                      <li key={idx} className="flex items-start gap-1.5">
+                                        <span className="mt-0.5 text-amber-400">•</span>
+                                        <span>{tip}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+
+                              {/* Collapsible Technical Details (Code Location + Raw Error Stack) */}
+                              {(c.errorMessage || diag?.codeLocation) && (
+                                <details className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2">
+                                  <summary className="cursor-pointer text-[11px] font-medium text-rose-300/90 hover:text-rose-200">
+                                    查看技术细节（失败代码位置与原始 Playwright 错误堆栈）
+                                  </summary>
+                                  <div className="mt-2 space-y-2">
+                                    {diag?.codeLocation && (
+                                      <div className="rounded border border-slate-800 bg-slate-900/90 p-2 font-mono text-[10.5px] text-slate-300">
+                                        <div className="text-blue-300">
+                                          报错位置：{diag.codeLocation.file}:{diag.codeLocation.line}
+                                          {diag.codeLocation.callerFile && (
+                                            <span className="ml-2 text-slate-400">
+                                              （调用自 {diag.codeLocation.callerFile}:{diag.codeLocation.callerLine}）
+                                            </span>
+                                          )}
+                                        </div>
+                                        {diag.codeLocation.snippet && (
+                                          <pre className="mt-1.5 overflow-x-auto whitespace-pre text-[10px] leading-5 text-slate-300">
+                                            {diag.codeLocation.snippet}
+                                          </pre>
+                                        )}
+                                      </div>
+                                    )}
+                                    {c.errorMessage && (
+                                      <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words rounded border border-rose-500/20 bg-slate-950 p-2 font-mono text-[10.5px] text-rose-200/90">
+                                        {c.errorMessage}
+                                      </pre>
+                                    )}
+                                  </div>
+                                </details>
+                              )}
+                            </div>
+
+                            {/* Right: Dedicated Failure-Moment Screenshot */}
+                            {diag?.failureScreenshotUrl && (
+                              <div className="flex flex-col xl:col-span-4">
+                                <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-rose-200">
+                                  <span className="inline-flex items-center gap-1">
+                                    <Camera className="h-3.5 w-3.5 text-rose-400" />
+                                    失败瞬间页面截图
+                                  </span>
+                                  <span className="text-[10px] font-normal text-rose-300/80">
+                                    点击放大
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveImageLightbox({
+                                      url: diag.failureScreenshotUrl!,
+                                      title: `${c.title} — 失败瞬间页面截图`,
+                                    })
+                                  }
+                                  className="group relative overflow-hidden rounded-lg border border-rose-500/40 bg-slate-950 text-left transition hover:border-rose-400"
+                                >
+                                  <img
+                                    src={diag.failureScreenshotUrl}
+                                    alt="失败瞬间页面截图"
+                                    className="w-full object-cover object-top"
+                                  />
+                                  <div className="flex items-center justify-between gap-2 border-t border-rose-500/25 bg-slate-900/95 px-2.5 py-1.5 text-[10.5px] text-slate-300">
+                                    <span className="truncate">
+                                      {diag.pageContext?.heading
+                                        ? `停留页：${diag.pageContext.heading}`
+                                        : '失败瞬间画面'}
+                                    </span>
+                                    <span className="inline-flex shrink-0 items-center gap-1 text-rose-300">
+                                      <Maximize2 className="h-2.5 w-2.5" /> 大图
+                                    </span>
+                                  </div>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* Goal & Objectives & Flow */}
                     <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                       <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
@@ -696,23 +971,6 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
                       </div>
                     </div>
 
-                    {/* Failure Box */}
-                    {(c.friendlyError || c.errorMessage) && (
-                      <div className="rounded-lg border border-rose-500/35 bg-rose-950/50 p-3 text-xs text-rose-200">
-                        <div className="font-semibold">{c.friendlyError || c.errorMessage}</div>
-                        {c.errorMessage && c.errorMessage !== c.friendlyError && (
-                          <details className="mt-1.5">
-                            <summary className="cursor-pointer text-[11px] text-rose-300/80">
-                              查看原始错误堆栈
-                            </summary>
-                            <pre className="mt-1 max-h-36 overflow-auto whitespace-pre-wrap break-words font-mono text-[10.5px] text-rose-200/90">
-                              {c.errorMessage}
-                            </pre>
-                          </details>
-                        )}
-                      </div>
-                    )}
-
                     {/* Verified Checkpoints */}
                     {doc && doc.verifiedChecks.length > 0 && (
                       <div>
@@ -739,34 +997,61 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
                     {/* Key Business API Calls Table (Collapsible) */}
                     {audit && audit.keyWriteApis.length > 0 && (
                       <div className="rounded-lg border border-slate-800 bg-slate-950/60">
-                        <button
-                          onClick={() => toggleApiExpand(c.id)}
-                          className="flex w-full items-center justify-between px-3 py-2 text-left text-[11.5px] font-semibold text-slate-300 hover:bg-slate-900/60"
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            <Globe className="h-3.5 w-3.5 text-blue-400" />
-                            关键业务接口链路记录（{audit.keyWriteApis.length} 个核心接口，共 {audit.apiCount} 次请求）
-                          </span>
-                          {apiExpanded ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                        </button>
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-slate-900/60">
+                          <button
+                            type="button"
+                            onClick={() => toggleApiExpand(c.id)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-semibold text-slate-300"
+                          >
+                            <Globe className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+                            <span className="truncate">
+                              关键业务接口链路记录（{audit.keyWriteApis.length} 个核心接口，共 {audit.apiCount} 次请求）
+                            </span>
+                            {apiExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openApiReplay({ caseId: c.id, callId: null, fullscreen: true })}
+                            className="inline-flex shrink-0 items-center gap-1 rounded bg-blue-500/15 px-2 py-0.5 text-[10.5px] font-medium text-blue-300 hover:bg-blue-500/25"
+                          >
+                            <Play className="h-2.5 w-2.5" />
+                            回放全部 {audit.apiCount} 次请求
+                          </button>
+                        </div>
                         {apiExpanded && (
                           <div className="border-t border-slate-800 overflow-x-auto">
                             <table className="w-full text-left font-mono text-[11px]">
                               <thead className="bg-slate-900/70 text-slate-400">
                                 <tr>
+                                  <th className="w-14 px-3 py-1.5">顺序</th>
                                   <th className="px-3 py-1.5">方法</th>
                                   <th className="px-3 py-1.5">接口路径</th>
                                   <th className="px-3 py-1.5 text-center">状态码</th>
                                   <th className="px-3 py-1.5 text-right">耗时</th>
+                                  <th className="w-20 px-3 py-1.5 text-right">报文</th>
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-800/70">
                                 {audit.keyWriteApis.map((api, idx) => (
-                                  <tr key={`${api.path}-${idx}`} className="hover:bg-slate-900/40">
+                                  <tr
+                                    key={`${api.id || api.path}-${idx}`}
+                                    onClick={() =>
+                                      openApiReplay({
+                                        caseId: c.id,
+                                        callId: api.id ?? null,
+                                        fullscreen: true,
+                                      })
+                                    }
+                                    className="cursor-pointer transition hover:bg-blue-500/10"
+                                    title="点击查看该请求的入参、响应与完整调用顺序"
+                                  >
+                                    <td className="px-3 py-1.5 text-slate-400">
+                                      {api.seq ? `#${String(api.seq).padStart(2, '0')}` : '-'}
+                                    </td>
                                     <td className="px-3 py-1.5 text-blue-300">{api.method}</td>
                                     <td className="px-3 py-1.5 text-slate-200">{api.path}</td>
                                     <td className="px-3 py-1.5 text-center">
@@ -786,6 +1071,9 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
                                       }`}
                                     >
                                       {api.timeMs}ms
+                                    </td>
+                                    <td className="px-3 py-1.5 text-right text-blue-300">
+                                      查看详情 →
                                     </td>
                                   </tr>
                                 ))}
@@ -831,6 +1119,40 @@ export const TabResultsView: React.FC<Props> = ({ run, onJumpToCase, onOpenTrace
       {/* Fullscreen 1440×900 HD Vector DOM Lightbox */}
       {activeMilestone && (
         <HdDomLightbox milestone={activeMilestone} onClose={() => setActiveMilestone(null)} />
+      )}
+
+      {/* Fullscreen Failure Screenshot Lightbox */}
+      {activeImageLightbox && (
+        <div
+          onClick={() => setActiveImageLightbox(null)}
+          className="fixed inset-0 z-50 flex flex-col bg-black/90 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mb-2 flex items-center justify-between rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-xs"
+          >
+            <div className="flex items-center gap-2 text-slate-100">
+              <Camera className="h-4 w-4 text-rose-400" />
+              <strong>{activeImageLightbox.title}</strong>
+            </div>
+            <button
+              onClick={() => setActiveImageLightbox(null)}
+              className="inline-flex items-center gap-1 rounded-md bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            >
+              <X className="h-3.5 w-3.5" /> 关闭
+            </button>
+          </div>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex min-h-0 flex-1 items-center justify-center overflow-auto"
+          >
+            <img
+              src={activeImageLightbox.url}
+              alt={activeImageLightbox.title}
+              className="max-h-full max-w-full rounded-lg border border-slate-700 shadow-2xl"
+            />
+          </div>
+        </div>
       )}
     </div>
   );

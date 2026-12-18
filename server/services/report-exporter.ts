@@ -7,6 +7,7 @@ import type {
   RunCaseResult,
   TestRunRecord,
 } from '../../shared/types.js';
+import { isBenignStepError } from '../../shared/step-noise.js';
 import { RUNS_DIR } from '../db.js';
 import { formatDuration } from './conclusion-builder.js';
 import { getTraceFrameBuffer } from './trace-frames.js';
@@ -319,7 +320,12 @@ export async function exportRunAsHtml(
       const audit = doc?.audit;
       const milestones = doc?.milestones || [];
 
-      const topSteps = c.steps.filter((st) => !st.parentId && st.category !== 'hook');
+      const topSteps = c.steps.filter(
+        (st) =>
+          !st.parentId &&
+          st.category !== 'hook' &&
+          !isBenignStepError(st, c.steps, c.status, c.errorMessage)
+      );
       const stepListHtml =
         topSteps.length > 0
           ? `<ol class="steps">${topSteps

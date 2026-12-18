@@ -19,6 +19,7 @@ import {
   ChevronLeft,
   Sparkles,
   Globe,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   RunCaseResult,
@@ -26,13 +27,16 @@ import type {
   TraceFrameItem,
   TraceSnapshotItem,
 } from '@shared/types';
+import { getBenignStepReason, isBenignStepError } from '@shared/step-noise';
 import { api, formatDuration } from '../api';
 
 interface Props {
   runId: string | null;
   activeCase: RunCaseResult | null;
   rawLogs: string[];
+  isRunning?: boolean;
   onOpenTrace: (tracePath: string) => void;
+  onRerunCase?: (target: RunCaseResult) => void;
 }
 
 type StepPhase = 'before' | 'action' | 'after';
@@ -76,26 +80,35 @@ function buildSnapshotUrl(traceAbsUrl: string, snap: TraceSnapshotItem): string 
 function StepRow({
   step,
   childrenMap,
+  benignStepIds,
   selectedStepId,
   onSelectStep,
   depth = 0,
 }: {
   step: StepRecord;
   childrenMap: Map<string, StepRecord[]>;
+  benignStepIds: Set<string>;
   selectedStepId: string | null;
   onSelectStep: (step: StepRecord) => void;
   depth?: number;
 }) {
   const children = childrenMap.get(step.id) || [];
-  const [expanded, setExpanded] = useState(step.status === 'failed');
+  const isBenign = benignStepIds.has(step.id);
+  const isRealFailed = step.status === 'failed' && !isBenign;
+  const [expanded, setExpanded] = useState(isRealFailed);
   const [showRaw, setShowRaw] = useState(false);
   const isSelected = selectedStepId === step.id;
 
   const icon =
     step.status === 'running' ? (
       <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
-    ) : step.status === 'failed' ? (
+    ) : isRealFailed ? (
       <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+    ) : isBenign ? (
+      <span
+        className="mt-0.5 inline-block h-3 w-3 shrink-0 rounded-full border border-slate-600 bg-slate-800/80"
+        title="已被脚本捕获或测试结束时中止的非致命探测步骤"
+      />
     ) : (
       <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
     );
@@ -114,8 +127,10 @@ function StepRow({
         className={`mb-1 cursor-pointer rounded-md border px-2.5 py-1.5 text-xs transition ${
           isSelected
             ? 'border-blue-500 bg-blue-500/20 ring-1 ring-blue-500/40'
-            : step.status === 'failed'
+            : isRealFailed
             ? 'border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/15'
+            : isBenign
+            ? 'border-slate-800/60 bg-slate-900/35 hover:bg-slate-800/50'
             : step.isBusinessStep
             ? 'border-blue-500/25 bg-blue-500/5 hover:bg-slate-800/80'
             : 'border-slate-800/90 bg-slate-900/60 hover:bg-slate-800/70'
@@ -145,14 +160,21 @@ function StepRow({
                 {children.length > 0 && <span className="mt-0.5 shrink-0">{icon}</span>}
                 <span
                   className={`break-words leading-snug ${
-                    step.status === 'failed'
+                    isRealFailed
                       ? 'font-semibold text-rose-200'
+                      : isBenign
+                      ? 'text-slate-400'
                       : step.isBusinessStep
                       ? 'font-semibold text-slate-100'
                       : 'text-slate-200'
                   }`}
                 >
                   {cleanTitle}
+                  {isBenign && (
+                    <span className="ml-1.5 inline-block rounded bg-slate-800/90 px-1 py-0.5 align-middle text-[9.5px] font-normal text-slate-400">
+                      {getBenignStepReason(step)}
+                    </span>
+                  )}
                 </span>
               </div>
               {step.rawTitle && step.rawTitle !== cleanTitle && (
@@ -173,9 +195,10 @@ function StepRow({
                 >
                   {step.rawTitle}
                   {step.location ? ` (${step.location.file}:${step.location.line})` : ''}
+                  {isBenign && step.error ? `\n${step.error.slice(0, 300)}` : ''}
                 </div>
               )}
-              {step.error && (
+              {step.error && !isBenign && (
                 <div className="mt-1 rounded bg-rose-950/70 p-1.5 font-mono text-[10px] text-rose-200 whitespace-pre-wrap break-words">
                   {step.error.slice(0, 400)}
                 </div>
@@ -195,6 +218,7 @@ function StepRow({
               key={ch.id}
               step={ch}
               childrenMap={childrenMap}
+              benignStepIds={benignStepIds}
               selectedStepId={selectedStepId}
               onSelectStep={onSelectStep}
               depth={depth + 1}
@@ -210,7 +234,9 @@ export const TabExecutionView: React.FC<Props> = ({
   runId,
   activeCase,
   rawLogs,
+  isRunning = false,
   onOpenTrace,
+  onRerunCase,
 }) => {
   const [subView, setSubView] = useState<'steps' | 'logs'>('steps');
   const [hideHooks, setHideHooks] = useState(true);
@@ -395,24 +421,38 @@ export const TabExecutionView: React.FC<Props> = ({
   }, [selectedStepId, subView]);
 
   // Visible steps hierarchy
-  const { visibleSteps, topSteps, childrenMap } = useMemo(() => {
+  const { visibleSteps, topSteps, childrenMap, benignStepIds } = useMemo(() => {
     const map = new Map<string, StepRecord[]>();
     const roots: StepRecord[] = [];
+    const benignIds = new Set<string>();
     if (!activeCase)
-      return { visibleSteps: [] as StepRecord[], topSteps: roots, childrenMap: map };
+      return {
+        visibleSteps: [] as StepRecord[],
+        topSteps: roots,
+        childrenMap: map,
+        benignStepIds: benignIds,
+      };
+
+    for (const s of activeCase.steps) {
+      if (isBenignStepError(s, activeCase.steps, activeCase.status, activeCase.errorMessage)) {
+        benignIds.add(s.id);
+      }
+    }
 
     const stepById = new Map(activeCase.steps.map((s) => [s.id, s]));
     const isUnderHook = (s: StepRecord): boolean => {
       let cur: StepRecord | undefined = s;
       while (cur) {
-        if (cur.category === 'hook' && cur.status !== 'failed') return true;
+        if (cur.category === 'hook' && (cur.status !== 'failed' || benignIds.has(cur.id))) {
+          return true;
+        }
         cur = cur.parentId ? stepById.get(cur.parentId) : undefined;
       }
       return false;
     };
 
     const visible = hideHooks
-      ? activeCase.steps.filter((s) => !isUnderHook(s))
+      ? activeCase.steps.filter((s) => !isUnderHook(s) && !benignIds.has(s.id))
       : activeCase.steps;
     const ids = new Set(visible.map((s) => s.id));
     for (const s of visible) {
@@ -423,7 +463,7 @@ export const TabExecutionView: React.FC<Props> = ({
         roots.push(s);
       }
     }
-    return { visibleSteps: visible, topSteps: roots, childrenMap: map };
+    return { visibleSteps: visible, topSteps: roots, childrenMap: map, benignStepIds: benignIds };
   }, [activeCase, hideHooks]);
 
   const fallbackShots = useMemo(
@@ -696,6 +736,22 @@ export const TabExecutionView: React.FC<Props> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onRerunCase && (
+            <button
+              onClick={() => onRerunCase(activeCase)}
+              disabled={isRunning}
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              title="按当前运行配置（无头/有头、速度、录制）立即复测本条用例"
+            >
+              {isRunning ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3 w-3" />
+              )}
+              复测此用例
+            </button>
+          )}
+
           <div className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
             <button
               onClick={() => setSubView('steps')}
@@ -814,14 +870,17 @@ export const TabExecutionView: React.FC<Props> = ({
             <>
               <div className="flex items-center justify-between border-b border-slate-800 px-3 py-1.5 text-[11px]">
                 <span className="font-semibold text-slate-300">中文操作步骤</span>
-                <label className="inline-flex cursor-pointer items-center gap-1 text-slate-400">
+                <label
+                  className="inline-flex cursor-pointer items-center gap-1 text-slate-400"
+                  title="隐藏前后置钩子，以及已被代码捕获或测试结束时中止的非致命探测等待步骤"
+                >
                   <input
                     type="checkbox"
                     checked={hideHooks}
                     onChange={(e) => setHideHooks(e.target.checked)}
                     className="accent-blue-500"
                   />
-                  隐藏钩子
+                  过滤噪声
                 </label>
               </div>
               <div ref={stepListRef} className="flex-1 overflow-y-auto p-2">
@@ -837,6 +896,7 @@ export const TabExecutionView: React.FC<Props> = ({
                       key={step.id}
                       step={step}
                       childrenMap={childrenMap}
+                      benignStepIds={benignStepIds}
                       selectedStepId={selectedStepId}
                       onSelectStep={handleSelectStep}
                     />

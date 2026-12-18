@@ -1,5 +1,6 @@
 import type {
   FsEntry,
+  RunApiCallsResponse,
   RunListItem,
   RunOptions,
   TestPreset,
@@ -146,6 +147,15 @@ export const api = {
     request<TraceFramesResponse>(
       `/api/runs/${encodeURIComponent(runId)}/trace-frames/${encodeURIComponent(caseId)}`
     ),
+  getRunApiCalls: (runId: string, opts?: { caseId?: string; includeSetup?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.caseId) qs.set('caseId', opts.caseId);
+    if (opts?.includeSetup) qs.set('includeSetup', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<RunApiCallsResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/api-calls${suffix}`
+    );
+  },
 };
 
 export function connectStudioWs(onMessage: (msg: WsServerMessage) => void): () => void {

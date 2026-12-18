@@ -8,6 +8,7 @@ import type {
 } from '../../shared/types.js';
 import { getTraceFrames } from './trace-frames.js';
 import { extractCaseAuditFromTrace, extractSmartMilestones } from './trace-audit.js';
+import { buildFailureDiagnosis } from './failure-diagnosis.js';
 
 function cleanCommentLine(raw: string): string {
   return raw
@@ -140,11 +141,13 @@ export function extractCaseBusinessDoc(
     }));
 
   // 2. Parse source file comments (JSDoc + numbered step comments inside test body)
+  // Prefer sourceFile when test() is dynamically registered inside a shared helper file.
   let jsDocLines: string[] = [];
   let sourceFlowSteps: string[] = [];
 
-  if (workspaceRoot && c.file) {
-    const absFile = path.resolve(workspaceRoot, c.file);
+  const docTargetFile = c.sourceFile || c.file;
+  if (workspaceRoot && docTargetFile) {
+    const absFile = path.resolve(workspaceRoot, docTargetFile);
     if (fs.existsSync(absFile)) {
       try {
         const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
@@ -320,14 +323,17 @@ export function enrichRunWithBusinessDocs(
     ...run,
     cases: run.cases.map((c) => {
       const baseDoc = extractCaseBusinessDoc(workspaceRoot, c);
-      const audit = extractCaseAuditFromTrace(c.tracePath);
+      const audit = extractCaseAuditFromTrace(c.tracePath, c.id, c.title);
       const milestones = extractSmartMilestones(run.id, c.id, c.tracePath, true);
+      const failureDiagnosis = buildFailureDiagnosis(workspaceRoot, c, audit);
       return {
         ...c,
+        ...(failureDiagnosis ? { friendlyError: failureDiagnosis.headline } : {}),
         businessDoc: {
           ...baseDoc,
           audit,
           milestones,
+          ...(failureDiagnosis ? { failureDiagnosis } : {}),
         },
         screenshots: refreshRealScreenshots(run.id, c),
       };

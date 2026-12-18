@@ -17,6 +17,12 @@ const execFileAsync = promisify(execFile);
 
 const CONFIG_REGEX = /^playwright(?:\.[^.]+)?\.config\.(ts|js|mjs|cjs)$/i;
 
+/**
+ * Increment when scanner output semantics change (v2: preserve spec entry file separately from helper sourceFile,
+ * and normalize Windows backslash file-suite titles).
+ */
+export const CURRENT_SCAN_VERSION = 2;
+
 export interface PlaywrightCliResolution {
   cliPath: string;
   resolvedFrom: string;
@@ -256,21 +262,30 @@ function resolveSpecRelFile(
   return trimmed.replace(/\\/g, '/');
 }
 
+function normalizeSlash(p?: string): string {
+  return (p || '').trim().replace(/\\/g, '/');
+}
+
 function collectSpecs(
   suites: PwJsonSuite[] | undefined,
   parentTitles: string[],
   out: ScannedTestCase[],
-  ctx: SpecResolutionContext
+  ctx: SpecResolutionContext,
+  ownerFile?: string
 ): void {
   if (!suites) return;
   for (const suite of suites) {
-    const isFileSuite = Boolean(suite.file && suite.title === suite.file);
+    const isFileSuite = Boolean(
+      suite.file && normalizeSlash(suite.title) === normalizeSlash(suite.file)
+    );
+    const nextOwnerFile = isFileSuite ? suite.file : ownerFile || suite.file;
     const nextTitles =
       suite.title && !isFileSuite ? [...parentTitles, suite.title] : [...parentTitles];
 
     if (suite.specs) {
       for (const spec of suite.specs) {
-        const rawFile = spec.file || suite.file || '';
+        const rawSpecFile = nextOwnerFile || suite.file || spec.file || '';
+        const rawSourceFile = spec.file || suite.file || nextOwnerFile || '';
         const line = spec.line || 0;
         const column = spec.column || 0;
         const tests =
@@ -279,18 +294,26 @@ function collectSpecs(
         for (const t of tests) {
           // Preserve empty string for unnamed default Playwright projects so runner won't pass --project=default
           const projectName = (t.projectName || '').trim();
-          const relFile = resolveSpecRelFile(rawFile, ctx, t.projectId, projectName);
+          const relFile = resolveSpecRelFile(rawSpecFile, ctx, t.projectId, projectName);
+          const relSourceFile = resolveSpecRelFile(rawSourceFile, ctx, t.projectId, projectName);
+          const sourceFile =
+            relSourceFile && relSourceFile !== relFile ? relSourceFile : undefined;
           const caseKey = `${projectName || 'default'}::${relFile}::${spec.title}`;
           const kind = inferCaseKind(projectName, relFile);
           const domainGroup = inferDomainGroup(projectName);
           const chineseSuite = nextTitles.find((s) => /[\u4e00-\u9fa5]/.test(s));
-          const fileHeadline = chineseSuite ? '' : readFileChineseHeadline(ctx.rootPath, relFile);
-          const shortFile = relFile.split('/').pop()?.replace(/\.spec\.(ts|js|mjs|cjs)$/i, '') || relFile;
+          const fileHeadline = chineseSuite
+            ? ''
+            : readFileChineseHeadline(ctx.rootPath, relFile) ||
+              (sourceFile ? readFileChineseHeadline(ctx.rootPath, sourceFile) : '');
+          const shortFile =
+            relFile.split('/').pop()?.replace(/\.spec\.(ts|js|mjs|cjs)$/i, '') || relFile;
           out.push({
             id: `${caseKey}::${line}`,
             caseKey,
             projectName,
             file: relFile,
+            ...(sourceFile ? { sourceFile } : {}),
             line,
             column,
             title: spec.title,
@@ -305,7 +328,7 @@ function collectSpecs(
     }
 
     if (suite.suites) {
-      collectSpecs(suite.suites, nextTitles, out, ctx);
+      collectSpecs(suite.suites, nextTitles, out, ctx, nextOwnerFile);
     }
   }
 }
@@ -386,6 +409,7 @@ export async function scanWorkspace(workspace: Workspace): Promise<WorkspaceScan
   return {
     workspaceId: workspace.id,
     scannedAt: new Date().toISOString(),
+    scanVersion: CURRENT_SCAN_VERSION,
     configFile: workspace.configFile,
     configFiles,
     projects,

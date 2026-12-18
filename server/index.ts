@@ -29,6 +29,7 @@ import {
 import { PlaywrightRunnerService } from './services/playwright-runner.js';
 import {
   browseDirectory,
+  CURRENT_SCAN_VERSION,
   enrichScannedCases,
   findPlaywrightCli,
   findPlaywrightConfigs,
@@ -43,6 +44,7 @@ import {
 } from './services/env-loader.js';
 import { exportRunAsHtml, exportRunAsMarkdown } from './services/report-exporter.js';
 import { getTraceFrameBuffer, getTraceFrames } from './services/trace-frames.js';
+import { extractRunApiCalls } from './services/trace-audit.js';
 import { enrichRunWithBusinessDocs } from './services/case-doc-extractor.js';
 
 const PORT = Number(process.env.STUDIO_PORT || 9527);
@@ -276,7 +278,9 @@ app.get('/api/workspaces/:id/scan', (req, res) => {
   }
   const cached = getWorkspaceScan(ws.id);
   const configs = findPlaywrightConfigs(ws.rootPath);
-  const enrichedScan = cached
+  // Invalidate pre-v2 scan caches that recorded helper files instead of spec entry files
+  const isFreshSchema = cached && (cached.scanVersion ?? 1) >= CURRENT_SCAN_VERSION;
+  const enrichedScan = isFreshSchema
     ? {
         ...cached,
         cases: enrichScannedCases(ws.rootPath, cached.cases),
@@ -425,6 +429,7 @@ app.post('/api/runs/:runId/rerun-failed', (req, res) => {
       caseKey: c.caseKey,
       projectName: c.projectName,
       file: c.file,
+      ...(c.sourceFile ? { sourceFile: c.sourceFile } : {}),
       line: c.line,
       title: c.title,
       suitePath: c.suitePath,
@@ -636,6 +641,24 @@ app.get('/pw-trace/{*filePath}', (req, res) => {
     res.setHeader('Service-Worker-Allowed', '/pw-trace/');
   }
   res.sendFile(absPath, { dotfiles: 'allow' });
+});
+
+// On-demand full chronological API request/response replay data from trace.zip
+app.get('/api/runs/:runId/api-calls', (req, res) => {
+  const run = runner.getLiveRun(req.params.runId) || getRunRecord(req.params.runId);
+  if (!run) {
+    res.status(404).json({ error: '运行记录不存在' });
+    return;
+  }
+  const caseId = typeof req.query.caseId === 'string' && req.query.caseId.trim()
+    ? req.query.caseId.trim()
+    : undefined;
+  const includeSetup = req.query.includeSetup === '1' || req.query.includeSetup === 'true';
+  try {
+    res.json(extractRunApiCalls(run, { caseId, includeSetup }));
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
 });
 
 // On-demand screencast timeline frames + DOM snapshots from trace.zip

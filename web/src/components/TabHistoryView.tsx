@@ -98,7 +98,7 @@ export const TabHistoryView: React.FC<Props> = ({
 
   return (
     <div className="h-full overflow-y-auto p-5">
-      <div className="mx-auto max-w-6xl space-y-4">
+      <div className="w-full space-y-4">
         {/* Top Summary & Pass-Rate Trend Chart */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {/* 4 Compact KPIs */}

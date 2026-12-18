@@ -34,6 +34,17 @@ class StudioReporter {
     }
   }
 
+  _findSpecFile(test) {
+    let cur = test && test.parent;
+    while (cur) {
+      if (cur.type === 'file' && cur.location && cur.location.file) {
+        return cur.location.file;
+      }
+      cur = cur.parent;
+    }
+    return (test && test.location && test.location.file) || '';
+  }
+
   _testMeta(test) {
     const titlePath = typeof test.titlePath === 'function' ? test.titlePath() : [];
     // titlePath usually: ['', projectName, filePath, ...describes, testTitle]
@@ -42,7 +53,11 @@ class StudioReporter {
       (test.parent && test.parent.project && test.parent.project()?.name) ||
       '';
     const projectName = String(rawProject || '').trim();
-    const relFile = this._relFile(test.location && test.location.file);
+    const rawSpecFile = this._findSpecFile(test);
+    const rawSourceFile = (test.location && test.location.file) || rawSpecFile;
+    const relFile = this._relFile(rawSpecFile);
+    const relSourceFile = this._relFile(rawSourceFile);
+    const sourceFile = relSourceFile && relSourceFile !== relFile ? relSourceFile : undefined;
     const suitePath = titlePath.slice(3, -1).filter(Boolean);
     const line = (test.location && test.location.line) || 0;
     const caseKey = `${projectName || 'default'}::${relFile}::${test.title}`;
@@ -51,6 +66,7 @@ class StudioReporter {
       caseKey,
       projectName,
       file: relFile,
+      ...(sourceFile ? { sourceFile } : {}),
       line,
       title: test.title,
       suitePath,

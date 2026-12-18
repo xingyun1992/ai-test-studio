@@ -188,6 +188,10 @@ export default function App() {
           showToast(
             updated.summary.failed > 0
               ? `执行完成：${updated.summary.passed} 通过 / ${updated.summary.failed} 失败`
+              : updated.summary.passed === 0
+              ? `执行结束：未实际执行用例（跳过 ${updated.summary.skipped} 条）`
+              : updated.summary.skipped > 0
+              ? `执行完成：${updated.summary.passed} 通过 / ${updated.summary.skipped} 跳过`
               : `执行完成：全部 ${updated.summary.passed} 条用例通过！`
           );
           return;
@@ -262,6 +266,7 @@ export default function App() {
       caseKey: c.caseKey,
       projectName: c.projectName,
       file: c.file,
+      ...(c.sourceFile ? { sourceFile: c.sourceFile } : {}),
       line: c.line,
       title: c.title,
       suitePath: c.suitePath,
@@ -321,6 +326,28 @@ export default function App() {
     } catch (err) {
       setBannerError((err as Error).message);
     }
+  };
+
+  const handleRerunSingleCase = async (target: RunCaseResult) => {
+    if (!activeWorkspace || activeRun?.status === 'running') return;
+    const matchedScan = scan?.cases.find(
+      (sc) =>
+        sc.caseKey === target.caseKey ||
+        (sc.title === target.title && sc.projectName === target.projectName)
+    );
+    const runTarget: ScannedTestCase = matchedScan || {
+      id: target.id,
+      caseKey: target.caseKey,
+      projectName: target.projectName,
+      file: target.file,
+      ...(target.sourceFile ? { sourceFile: target.sourceFile } : {}),
+      line: target.line,
+      column: 0,
+      title: target.title,
+      suitePath: target.suitePath,
+      tags: [],
+    };
+    await startRunWithCases([runTarget], `复测：${target.title.slice(0, 32)}`);
   };
 
   const handleOpenTrace = async (tracePath: string) => {
@@ -714,26 +741,32 @@ export default function App() {
                 runId={activeRun?.id || null}
                 activeCase={activeCase}
                 rawLogs={activeRun?.rawLogs || []}
+                isRunning={isRunning}
                 onOpenTrace={handleOpenTrace}
+                onRerunCase={handleRerunSingleCase}
               />
             )}
             {activeTab === 2 && (
               <TabSummaryView
                 run={activeRun}
+                isRunning={isRunning}
                 onJumpToCase={(key) => {
                   setSelectedCaseKey(key);
                   setActiveTab(1);
                 }}
+                onRerunCase={handleRerunSingleCase}
               />
             )}
             {activeTab === 3 && (
               <TabResultsView
                 run={activeRun}
+                isRunning={isRunning}
                 onJumpToCase={(key) => {
                   setSelectedCaseKey(key);
                   setActiveTab(1);
                 }}
                 onOpenTrace={handleOpenTrace}
+                onRerunCase={handleRerunSingleCase}
               />
             )}
             {activeTab === 4 && (

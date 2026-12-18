@@ -5,21 +5,73 @@ export function stripAnsi(input: string): string {
   return input.replace(ANSI_RE, '');
 }
 
+export function humanizeRegexLabel(raw: string): string {
+  return raw
+    .replace(/^\^|\$$/g, '')
+    .split('|')
+    .map((part) => part.replace(/^\^|\$$/g, '').replace(/\\([.*+?^${}()|[\]\\/])/g, '$1').trim())
+    .filter(Boolean)
+    .join(' / ');
+}
+
+export function describePlaywrightLocator(locatorExpr: string): string {
+  const raw = (locatorExpr || '').trim();
+  if (!raw) return '目标页面元素';
+
+  const nameMatch = raw.match(/name:\s*['"/]([^'"/]+)['"/]/);
+  const textMatch = raw.match(/getBy(?:Text|Label|Placeholder|Title)\(\s*['"/]([^'"/]+)['"/]/);
+  const ariaMatch = raw.match(/aria-label\*?=["']([^"']+)["']/);
+  const testIdMatch = raw.match(/getByTestId\(['"]([^'"]+)['"]\)/);
+  const hasTextMatch = raw.match(/hasText:\s*['"/]([^'"/]+)['"/]/);
+
+  const label = humanizeRegexLabel(
+    nameMatch?.[1] || textMatch?.[1] || ariaMatch?.[1] || hasTextMatch?.[1] || testIdMatch?.[1] || ''
+  );
+
+  // Detect container/element semantics from locator chain
+  const isFormField = /\.form-field|el-form-item|ant-form-item/.test(raw);
+  const endsWithButton = /\.locator\(\s*['"][^'"]*button[^'"]*['"]\s*\)|getByRole\(\s*['"]button['"]/.test(raw);
+  const endsWithInput = /\.locator\(\s*['"][^'"]*(?:input|textarea)[^'"]*['"]\s*\)|getByRole\(\s*['"](?:textbox|searchbox|spinbutton)['"]/.test(raw);
+  const endsWithTab = /getByRole\(\s*['"]tab['"]|\.tab/.test(raw);
+  const endsWithDialog = /getByRole\(\s*['"]dialog['"]|\.dialog|\.modal|\.drawer/.test(raw);
+  const endsWithOption = /getByRole\(\s*['"]option['"]|\.dropdown|\.option/.test(raw);
+  const endsWithTable = /getByRole\(\s*['"](?:table|row|cell)['"]|\btable\b|\btbody\b/.test(raw);
+
+  if (label) {
+    if (isFormField && endsWithButton) return `表单项「${label}」中的选择按钮`;
+    if (isFormField && endsWithInput) return `表单项「${label}」的输入框`;
+    if (isFormField) return `表单项「${label}」`;
+    if (endsWithButton) return `「${label}」按钮`;
+    if (endsWithInput) return `「${label}」输入框`;
+    if (endsWithTab) return `「${label}」页签`;
+    if (endsWithDialog) return `「${label}」弹窗`;
+    if (endsWithOption) return `下拉选项「${label}」`;
+    return `「${label}」元素`;
+  }
+
+  if (endsWithDialog) return '弹窗 / 抽屉容器';
+  if (endsWithTable) return '数据表格区域';
+  if (endsWithButton) return '页面按钮';
+  if (endsWithInput) return '页面输入框';
+  if (raw.includes('main:visible')) return '页面主内容区';
+  return '目标页面元素';
+}
+
 function extractReadableTarget(raw: string): string {
   const nameMatch = raw.match(/name:\s*['"/]([^'"/]+)['"/]/);
-  if (nameMatch?.[1]) return `「${nameMatch[1]}」`;
+  if (nameMatch?.[1]) return `「${humanizeRegexLabel(nameMatch[1])}」`;
 
-  const textMatch = raw.match(/getBy(?:Text|Label|Placeholder|Title)\(['"]([^'"]+)['"]/);
-  if (textMatch?.[1]) return `「${textMatch[1]}」`;
+  const textMatch = raw.match(/getBy(?:Text|Label|Placeholder|Title)\(['"/]([^'"/]+)['"/]/);
+  if (textMatch?.[1]) return `「${humanizeRegexLabel(textMatch[1])}」`;
 
   const ariaMatch = raw.match(/aria-label\*?=["']([^"']+)["']/);
-  if (ariaMatch?.[1]) return `「${ariaMatch[1]}」`;
+  if (ariaMatch?.[1]) return `「${humanizeRegexLabel(ariaMatch[1])}」`;
 
   const testIdMatch = raw.match(/getByTestId\(['"]([^'"]+)['"]\)/);
   if (testIdMatch?.[1]) return `[${testIdMatch[1]}]`;
 
   const hasTextMatch = raw.match(/hasText:\s*['"/]([^'"/]+)['"/]/);
-  if (hasTextMatch?.[1]) return `「${hasTextMatch[1]}」`;
+  if (hasTextMatch?.[1]) return `「${humanizeRegexLabel(hasTextMatch[1])}」`;
 
   return '';
 }
@@ -190,6 +242,10 @@ export function buildFriendlyError(rawError?: string): string | undefined {
     .map((l) => l.trim())
     .filter(Boolean);
 
+  if (/No tests found/i.test(clean)) {
+    return 'Playwright 未匹配到可执行的测试用例（Error: No tests found），请点击左侧「重新扫描」或检查测试文件与项目配置。';
+  }
+
   if (clean.includes('灰盒观测断言失败') || clean.includes('failedResponses')) {
     const httpMatch = clean.match(/status['":\s]+(4\d\d|5\d\d)/);
     const urlMatch = clean.match(/url['":\s]+['"]([^'"]+)['"]/);
@@ -200,11 +256,59 @@ export function buildFriendlyError(rawError?: string): string | undefined {
   }
 
   if (/Timeout\s+\d+ms\s+exceeded/i.test(clean)) {
+    const timeoutMs = clean.match(/Timeout\s+(\d+)ms/i)?.[1];
+    const secLabel = timeoutMs ? `${(Number(timeoutMs) / 1000).toFixed(1)}s` : '';
+    const waitTargetMatch = clean.match(/waiting for\s+(.+)/i);
+    if (waitTargetMatch?.[1]) {
+      const targetDesc = describePlaywrightLocator(waitTargetMatch[1]);
+      return `等待${targetDesc}出现或可交互超时${secLabel ? `（${secLabel}）` : ''}，页面上始终未就绪`;
+    }
     const first = lines[0] || clean.slice(0, 140);
     return `操作等待超时：${first.replace(/^Error:\s*/i, '')}`;
   }
 
   if (/expect\(.+\)\./i.test(clean)) {
+    const locatorLine = lines.find((l) => l.startsWith('Locator:'))?.replace(/^Locator:\s*/, '') || '';
+    const timeoutMatch = clean.match(/Timeout:\s*(\d+)ms/i);
+    const secLabel = timeoutMatch ? `${(Number(timeoutMatch[1]) / 1000).toFixed(1)}s` : '';
+    const notFound = /element\(s\) not found/i.test(clean);
+    const expectedLine = lines.find((l) => l.startsWith('Expected:'))?.replace(/^Expected:\s*/, '') || '';
+    const receivedLine = lines.find((l) => l.startsWith('Received:'))?.replace(/^Received:\s*/, '') || '';
+
+    // Custom Chinese expect message (first line before Expected/Received)
+    const firstLine = lines[0]?.replace(/^Error:\s*/i, '').trim() || '';
+    const hasChineseCustomMsg =
+      /[\u4e00-\u9fa5]/.test(firstLine) && !firstLine.startsWith('expect(');
+    if (hasChineseCustomMsg) {
+      const diff =
+        expectedLine && receivedLine ? `（期望：${expectedLine}，实际：${receivedLine}）` : '';
+      return `业务断言失败：${firstLine}${diff}`;
+    }
+
+    if (locatorLine && /toBeVisible/i.test(clean)) {
+      const targetDesc = describePlaywrightLocator(locatorLine);
+      if (notFound) {
+        return `页面上未找到${targetDesc}${secLabel ? `（等待 ${secLabel} 超时）` : ''}`;
+      }
+      return `${targetDesc}未处于可见状态${secLabel ? `（等待 ${secLabel} 超时）` : ''}`;
+    }
+
+    if (locatorLine && /toBeHidden/i.test(clean)) {
+      const targetDesc = describePlaywrightLocator(locatorLine);
+      return `${targetDesc}未按预期消失或隐藏${secLabel ? `（等待 ${secLabel} 超时）` : ''}`;
+    }
+
+    if (locatorLine && /toHaveText|toContainText/i.test(clean)) {
+      const targetDesc = describePlaywrightLocator(locatorLine);
+      const diff =
+        expectedLine && receivedLine ? `（期望：${expectedLine}，实际：${receivedLine}）` : '';
+      return `${targetDesc}文案不符合预期${diff}`;
+    }
+
+    if (expectedLine && receivedLine) {
+      return `断言结果不符：期望 ${expectedLine}，实际得到 ${receivedLine}`;
+    }
+
     const summary = lines.slice(0, 3).join(' | ');
     return `断言校验未通过：${summary.slice(0, 260)}`;
   }

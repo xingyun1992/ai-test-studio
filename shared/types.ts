@@ -54,6 +54,7 @@ export interface ScannedTestCase {
   caseKey: string;
   projectName: string;
   file: string;
+  sourceFile?: string;
   line: number;
   column: number;
   title: string;
@@ -67,6 +68,7 @@ export interface ScannedTestCase {
 export interface WorkspaceScanResult {
   workspaceId: string;
   scannedAt: string;
+  scanVersion?: number;
   configFile: string;
   configFiles: string[];
   projects: ScannedProject[];
@@ -78,6 +80,7 @@ export interface RunCaseTarget {
   caseKey: string;
   projectName: string;
   file: string;
+  sourceFile?: string;
   line: number;
   title: string;
   suitePath: string[];
@@ -139,11 +142,76 @@ export type CaseStatus =
   | 'skipped'
   | 'interrupted';
 
+export interface ApiHeaderPair {
+  name: string;
+  value: string;
+}
+
+export interface ApiCallTimings {
+  dns?: number;
+  connect?: number;
+  ssl?: number;
+  send?: number;
+  wait?: number;
+  receive?: number;
+}
+
 export interface ApiCallRecord {
+  id?: string;
+  seq?: number;
+  caseId?: string;
+  caseTitle?: string;
   method: string;
   path: string;
+  url?: string;
   status: number;
   timeMs: number;
+  startedAt?: string;
+  offsetMs?: number;
+  source?: 'browser' | 'api';
+}
+
+export interface ApiCallDetail extends ApiCallRecord {
+  id: string;
+  seq: number;
+  caseId: string;
+  caseTitle: string;
+  url: string;
+  statusText: string;
+  startedAt: string;
+  startedTimestampMs: number;
+  offsetMs: number;
+  source: 'browser' | 'api';
+  requestMimeType?: string;
+  responseMimeType?: string;
+  requestSize?: number;
+  responseSize?: number;
+  queryParams: ApiHeaderPair[];
+  requestHeaders: ApiHeaderPair[];
+  responseHeaders: ApiHeaderPair[];
+  requestBody: string | null;
+  requestBodyTruncated?: boolean;
+  responseBody: string | null;
+  responseBodyTruncated?: boolean;
+  timings?: ApiCallTimings;
+  bizSuccess?: boolean;
+  bizMessage?: string;
+}
+
+export interface RunApiCallsResponse {
+  runId: string;
+  total: number;
+  failedCount: number;
+  bizFailedCount: number;
+  avgTimeMs: number;
+  maxTimeMs: number;
+  cases: Array<{
+    caseId: string;
+    caseTitle: string;
+    apiCount: number;
+    failedCount: number;
+  }>;
+  calls: ApiCallDetail[];
 }
 
 export interface CaseQualityAudit {
@@ -172,6 +240,39 @@ export interface CaseMilestoneSnapshot {
   fallbackImgUrl?: string;
 }
 
+export interface CaseFailureTimelineItem {
+  text: string;
+  status: 'passed' | 'failed';
+  durationMs: number;
+  location?: string;
+}
+
+export interface CaseFailurePageContext {
+  url?: string;
+  heading?: string;
+  activeTab?: string;
+  pageKindHint?: string;
+  visibleButtons?: string[];
+}
+
+export interface CaseFailureDiagnosis {
+  headline: string;
+  category: string;
+  expected: string;
+  actual: string;
+  timeline: CaseFailureTimelineItem[];
+  pageContext?: CaseFailurePageContext;
+  suggestions: string[];
+  codeLocation?: {
+    file: string;
+    line: number;
+    snippet?: string;
+    callerFile?: string;
+    callerLine?: number;
+  };
+  failureScreenshotUrl?: string;
+}
+
 export interface CaseBusinessDoc {
   isSetup: boolean;
   featureName: string;
@@ -184,6 +285,7 @@ export interface CaseBusinessDoc {
   }>;
   audit?: CaseQualityAudit;
   milestones?: CaseMilestoneSnapshot[];
+  failureDiagnosis?: CaseFailureDiagnosis;
 }
 
 export interface RunCaseResult {
@@ -191,6 +293,7 @@ export interface RunCaseResult {
   caseKey: string;
   projectName: string;
   file: string;
+  sourceFile?: string;
   line: number;
   title: string;
   suitePath: string[];
