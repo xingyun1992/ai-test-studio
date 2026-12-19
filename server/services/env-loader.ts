@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Workspace, WorkspaceEnvVar } from '../../shared/types.js';
+import type { Workspace, WorkspaceEnvProfile, WorkspaceEnvVar } from '../../shared/types.js';
 import { isLikelySecretEnvKey, parseDotEnvText } from '../../shared/env-utils.js';
 
 const ENV_FILE_RE = /^\.env(?:\.[A-Za-z0-9_.-]+)?$/i;
@@ -147,22 +147,27 @@ export function sanitizeEnvVars(input: unknown): WorkspaceEnvVar[] {
  * Build merged runtime environment for scanning or running a workspace.
  * Precedence (low -> high):
  *   1. Host process.env
- *   2. Workspace's selected `.env` file (if configured & exists)
- *   3. Workspace's enabled custom KV envVars
+ *   2. Workspace's (or active EnvProfile's) selected `.env` file (if configured & exists)
+ *   3. Workspace's (or active EnvProfile's) enabled custom KV envVars
  */
 export function buildWorkspaceRuntimeEnv(
-  workspace: Pick<Workspace, 'rootPath' | 'envFile' | 'envVars'>
+  workspace: Pick<Workspace, 'rootPath' | 'envFile' | 'envVars'>,
+  profile?: Pick<WorkspaceEnvProfile, 'envFile' | 'envVars'> | null
 ): {
   env: NodeJS.ProcessEnv;
   loadedFileKeys: string[];
   customKeys: string[];
+  effectiveEnvFile: string;
 } {
   const merged: NodeJS.ProcessEnv = { ...process.env };
   const loadedFileKeys: string[] = [];
   const customKeys: string[] = [];
 
-  if (workspace.envFile?.trim()) {
-    const abs = resolveSafeEnvFilePath(workspace.rootPath, workspace.envFile);
+  const effectiveEnvFile = (profile ? profile.envFile : workspace.envFile) || '';
+  const effectiveVars = profile ? profile.envVars : workspace.envVars || [];
+
+  if (effectiveEnvFile.trim()) {
+    const abs = resolveSafeEnvFilePath(workspace.rootPath, effectiveEnvFile);
     if (abs && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
       try {
         const parsed = parseDotEnvText(fs.readFileSync(abs, 'utf8'));
@@ -178,7 +183,7 @@ export function buildWorkspaceRuntimeEnv(
     }
   }
 
-  for (const item of workspace.envVars || []) {
+  for (const item of effectiveVars) {
     const key = item.key?.trim();
     if (!key || !item.enabled) continue;
     merged[key] = item.value ?? '';
@@ -189,5 +194,6 @@ export function buildWorkspaceRuntimeEnv(
     env: merged,
     loadedFileKeys,
     customKeys,
+    effectiveEnvFile,
   };
 }

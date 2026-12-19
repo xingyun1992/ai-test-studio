@@ -5,6 +5,8 @@ import {
   FolderKanban,
   Activity,
   FileBarChart2,
+  CalendarClock,
+  Settings,
   LogOut,
   KeyRound,
   Loader2,
@@ -13,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { AuthUser, TaskQueueItem } from '@shared/types';
 
-export type NavSection = 'home' | 'projects' | 'tasks' | 'reports';
+export type NavSection = 'home' | 'projects' | 'tasks' | 'reports' | 'schedules' | 'settings';
 
 interface Props {
   activeSection: NavSection;
@@ -94,6 +96,16 @@ export const AppSidebar: React.FC<Props> = ({
             {reportCount}
           </span>
         ) : undefined,
+    },
+    {
+      key: 'schedules',
+      label: '定时巡检',
+      icon: CalendarClock,
+    },
+    {
+      key: 'settings',
+      label: '系统管理',
+      icon: Settings,
     },
   ];
 

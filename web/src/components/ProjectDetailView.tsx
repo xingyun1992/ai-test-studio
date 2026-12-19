@@ -46,14 +46,21 @@ interface Props {
   headed: boolean;
   slowMo: number;
   traceMode: 'on' | 'retain-on-failure';
+  workers?: number;
+  retries?: number;
   onToggleHeaded: () => void;
   onToggleSlowMo: () => void;
   onToggleTraceMode: () => void;
+  onChangeWorkers: (workers: number | undefined) => void;
+  onChangeRetries: (retries: number | undefined) => void;
   onBack: () => void;
   onSwitchConfig: (nextConfig: string) => void;
   onRescan: () => void;
   onEnvSaved: (rescan: boolean) => Promise<void> | void;
-  onStartTest: (targetCases: ScannedTestCase[], label?: string) => Promise<void> | void;
+  onStartTest: (
+    targetCases: ScannedTestCase[],
+    opts?: { label?: string; envProfileId?: string; envProfileName?: string }
+  ) => Promise<void> | void;
   onCreatePreset: (name: string, description: string, caseKeys: string[]) => Promise<void>;
   onDeletePreset: (presetId: string) => Promise<void>;
   onOpenRun: (runId: string, targetTab: 1 | 2 | 3) => void;
@@ -95,9 +102,13 @@ export const ProjectDetailView: React.FC<Props> = ({
   headed,
   slowMo,
   traceMode,
+  workers,
+  retries,
   onToggleHeaded,
   onToggleSlowMo,
   onToggleTraceMode,
+  onChangeWorkers,
+  onChangeRetries,
   onBack,
   onSwitchConfig,
   onRescan,
@@ -113,6 +124,7 @@ export const ProjectDetailView: React.FC<Props> = ({
   const [tab, setTab] = useState<ProjectDetailTab>(initialTab);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [taskLabel, setTaskLabel] = useState('');
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
   const [starting, setStarting] = useState(false);
 
   const [search, setSearch] = useState('');
@@ -138,7 +150,15 @@ export const ProjectDetailView: React.FC<Props> = ({
     setTaskLabel('');
     setDomainFilter('AUTO');
     setDidInitCollapse(false);
+    const defaultProfile = (workspace.envProfiles || []).find((p) => p.isDefault);
+    setSelectedProfileId(defaultProfile?.id || '');
   }, [workspace.id]);
+
+  const envProfiles = workspace.envProfiles || [];
+  const selectedProfile = useMemo(
+    () => envProfiles.find((p) => p.id === selectedProfileId) || null,
+    [envProfiles, selectedProfileId]
+  );
 
   const cases = scan?.cases || [];
 
@@ -290,7 +310,11 @@ export const ProjectDetailView: React.FC<Props> = ({
     if (checkedCases.length === 0) return;
     setStarting(true);
     try {
-      await onStartTest(checkedCases, taskLabel.trim() || undefined);
+      await onStartTest(checkedCases, {
+        label: taskLabel.trim() || undefined,
+        envProfileId: selectedProfile?.id,
+        envProfileName: selectedProfile?.name,
+      });
     } finally {
       setStarting(false);
     }
@@ -580,7 +604,13 @@ export const ProjectDetailView: React.FC<Props> = ({
                         </button>
                         <button
                           disabled={matched.length === 0}
-                          onClick={() => onStartTest(matched, p.name)}
+                          onClick={() =>
+                            onStartTest(matched, {
+                              label: p.name,
+                              envProfileId: selectedProfile?.id,
+                              envProfileName: selectedProfile?.name,
+                            })
+                          }
                           className="rounded bg-blue-600/80 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-500 disabled:opacity-40"
                         >
                           直接跑
@@ -798,24 +828,78 @@ export const ProjectDetailView: React.FC<Props> = ({
                       </span>
                     </button>
                   </div>
-                </div>
 
-                {/* Active Env Status */}
-                <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-medium text-slate-300">当前环境变量</div>
-                    <div className="truncate font-mono text-[10.5px] text-slate-500">
-                      {workspace.envFile || '默认'}
-                      {workspace.activeEnvCount > 0 ? ` + ${workspace.activeEnvCount} 覆盖` : ''}
+                  {/* Concurrency (workers) & Retries */}
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <label className="mb-1 block text-[10.5px] text-slate-400">并发数 (Workers)</label>
+                      <select
+                        value={workers ?? ''}
+                        onChange={(e) =>
+                          onChangeWorkers(e.target.value ? Number(e.target.value) : undefined)
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+                      >
+                        <option value="">默认配置</option>
+                        <option value="1">1 并发（串行）</option>
+                        <option value="2">2 并发</option>
+                        <option value="4">4 并发</option>
+                        <option value="8">8 并发</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10.5px] text-slate-400">失败自动重试</label>
+                      <select
+                        value={retries ?? ''}
+                        onChange={(e) =>
+                          onChangeRetries(e.target.value !== '' ? Number(e.target.value) : undefined)
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+                      >
+                        <option value="">默认配置</option>
+                        <option value="0">不重试 (0)</option>
+                        <option value="1">重试 1 次</option>
+                        <option value="2">重试 2 次</option>
+                      </select>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setTab('env')}
-                    className="shrink-0 text-[11px] font-medium text-emerald-400 hover:text-emerald-300"
-                  >
-                    去配置 →
-                  </button>
+                </div>
+
+                {/* Active Env Profile Selector */}
+                <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-slate-300">运行环境方案</span>
+                    <button
+                      type="button"
+                      onClick={() => setTab('env')}
+                      className="text-[11px] font-medium text-emerald-400 hover:text-emerald-300"
+                    >
+                      去配置 →
+                    </button>
+                  </div>
+                  {envProfiles.length > 0 ? (
+                    <select
+                      value={selectedProfileId}
+                      onChange={(e) => setSelectedProfileId(e.target.value)}
+                      className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-violet-500 focus:outline-none"
+                    >
+                      <option value="">
+                        项目默认环境（{workspace.envFile || '无 .env'}
+                        {workspace.activeEnvCount > 0 ? ` + ${workspace.activeEnvCount} 项` : ''}）
+                      </option>
+                      {envProfiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                          {p.envFile ? ` (${p.envFile})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="truncate font-mono text-[10.5px] text-slate-500">
+                      {workspace.envFile || '项目默认'}
+                      {workspace.activeEnvCount > 0 ? ` + ${workspace.activeEnvCount} 覆盖` : ''}
+                    </div>
+                  )}
                 </div>
 
                 {/* Selected Cases Preview */}

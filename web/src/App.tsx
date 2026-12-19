@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import type {
   AuthUser,
@@ -18,10 +18,32 @@ import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AddWorkspaceModal } from './components/AddWorkspaceModal';
 import { HomeView } from './components/HomeView';
 import { ProjectsView } from './components/ProjectsView';
-import { ProjectDetailView, type ProjectDetailTab } from './components/ProjectDetailView';
 import { TasksView } from './components/TasksView';
-import { ReportsView } from './components/ReportsView';
-import { ExecutionWorkbenchView } from './components/ExecutionWorkbenchView';
+import type { ProjectDetailTab } from './components/ProjectDetailView';
+
+// Route-level code splitting for heavy views
+const ProjectDetailView = lazy(() =>
+  import('./components/ProjectDetailView').then((m) => ({ default: m.ProjectDetailView }))
+);
+const ExecutionWorkbenchView = lazy(() =>
+  import('./components/ExecutionWorkbenchView').then((m) => ({
+    default: m.ExecutionWorkbenchView,
+  }))
+);
+const ReportsView = lazy(() =>
+  import('./components/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const ReportDiffView = lazy(() =>
+  import('./components/ReportDiffView').then((m) => ({ default: m.ReportDiffView }))
+);
+const SchedulesView = lazy(() =>
+  import('./components/SchedulesView').then((m) => ({ default: m.SchedulesView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+
+type ExecutionOrigin = 'home' | 'projects' | 'tasks' | 'reports' | 'schedules';
 
 type AppRoute =
   | { kind: 'home' }
@@ -29,14 +51,109 @@ type AppRoute =
   | { kind: 'project-detail'; workspaceId: string; tab: ProjectDetailTab }
   | { kind: 'tasks' }
   | { kind: 'reports' }
+  | { kind: 'report-diff'; baseRunId: string; compareRunId: string }
+  | { kind: 'schedules' }
+  | { kind: 'settings' }
   | {
       kind: 'execution';
       runId: string;
-      from: 'home' | 'projects' | 'tasks' | 'reports';
+      from: ExecutionOrigin;
       fromWorkspaceId?: string;
       initialTab: 1 | 2 | 3 | 4;
       focusRunning: boolean;
     };
+
+function parseRouteFromLocation(): AppRoute {
+  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  const qs = new URLSearchParams(window.location.search);
+
+  if (pathname === '/' || pathname === '/home') return { kind: 'home' };
+  if (pathname === '/projects') return { kind: 'projects' };
+  if (pathname.startsWith('/projects/')) {
+    const workspaceId = decodeURIComponent(pathname.slice('/projects/'.length));
+    const rawTab = qs.get('tab');
+    const tab: ProjectDetailTab =
+      rawTab === 'env' || rawTab === 'history' ? rawTab : 'cases';
+    if (workspaceId) return { kind: 'project-detail', workspaceId, tab };
+    return { kind: 'projects' };
+  }
+  if (pathname === '/tasks') return { kind: 'tasks' };
+  if (pathname.startsWith('/tasks/')) {
+    const runId = decodeURIComponent(pathname.slice('/tasks/'.length));
+    const rawTab = Number(qs.get('tab') || 1);
+    const initialTab = (rawTab >= 1 && rawTab <= 4 ? rawTab : 1) as 1 | 2 | 3 | 4;
+    const rawFrom = qs.get('from');
+    const from: ExecutionOrigin =
+      rawFrom === 'home' ||
+      rawFrom === 'projects' ||
+      rawFrom === 'reports' ||
+      rawFrom === 'schedules'
+        ? rawFrom
+        : 'tasks';
+    const fromWorkspaceId = qs.get('ws') || undefined;
+    if (runId) {
+      return {
+        kind: 'execution',
+        runId,
+        from,
+        fromWorkspaceId,
+        initialTab,
+        focusRunning: initialTab === 1,
+      };
+    }
+    return { kind: 'tasks' };
+  }
+  if (pathname === '/reports/diff') {
+    const baseRunId = qs.get('base') || '';
+    const compareRunId = qs.get('compare') || '';
+    if (baseRunId && compareRunId) {
+      return { kind: 'report-diff', baseRunId, compareRunId };
+    }
+    return { kind: 'reports' };
+  }
+  if (pathname === '/reports') return { kind: 'reports' };
+  if (pathname === '/schedules') return { kind: 'schedules' };
+  if (pathname === '/settings') return { kind: 'settings' };
+  return { kind: 'home' };
+}
+
+function routeToUrl(route: AppRoute): string {
+  switch (route.kind) {
+    case 'home':
+      return '/';
+    case 'projects':
+      return '/projects';
+    case 'project-detail':
+      return `/projects/${encodeURIComponent(route.workspaceId)}?tab=${route.tab}`;
+    case 'tasks':
+      return '/tasks';
+    case 'reports':
+      return '/reports';
+    case 'report-diff':
+      return `/reports/diff?base=${encodeURIComponent(route.baseRunId)}&compare=${encodeURIComponent(
+        route.compareRunId
+      )}`;
+    case 'schedules':
+      return '/schedules';
+    case 'settings':
+      return '/settings';
+    case 'execution': {
+      const qs = new URLSearchParams();
+      if (route.initialTab !== 1) qs.set('tab', String(route.initialTab));
+      if (route.from !== 'tasks') qs.set('from', route.from);
+      if (route.fromWorkspaceId) qs.set('ws', route.fromWorkspaceId);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return `/tasks/${encodeURIComponent(route.runId)}${suffix}`;
+    }
+  }
+}
+
+const LazyFallback = () => (
+  <div className="flex h-full items-center justify-center gap-2 text-xs text-slate-400">
+    <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+    <span>正在加载视图...</span>
+  </div>
+);
 
 export default function App() {
   // Authentication state
@@ -46,10 +163,28 @@ export default function App() {
   const [defaultUsername, setDefaultUsername] = useState('admin');
   const [changePwdOpen, setChangePwdOpen] = useState(false);
 
-  // Navigation & layout state
-  const [route, setRoute] = useState<AppRoute>({ kind: 'home' });
+  // URL-synchronized route state
+  const [route, setRouteState] = useState<AppRoute>(() => parseRouteFromLocation());
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
+
+  const navigate = useCallback((next: AppRoute, replace = false) => {
+    setRouteState(next);
+    const nextUrl = routeToUrl(next);
+    const curUrl = `${window.location.pathname}${window.location.search}`;
+    if (curUrl !== nextUrl) {
+      if (replace) window.history.replaceState(null, '', nextUrl);
+      else window.history.pushState(null, '', nextUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRouteState(parseRouteFromLocation());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   // Core data state
   const [workspaces, setWorkspaces] = useState<WorkspaceOverview[]>([]);
@@ -65,10 +200,12 @@ export default function App() {
   const [activeRun, setActiveRun] = useState<TestRunRecord | null>(null);
   const [loadingRun, setLoadingRun] = useState(false);
 
-  // Global quick run options
+  // Global run options
   const [headed, setHeaded] = useState(false);
   const [slowMo, setSlowMo] = useState<number>(0);
   const [traceMode, setTraceMode] = useState<'on' | 'retain-on-failure'>('on');
+  const [workers, setWorkers] = useState<number | undefined>(undefined);
+  const [retries, setRetries] = useState<number | undefined>(undefined);
 
   // Feedback banners
   const [bannerError, setBannerError] = useState('');
@@ -129,13 +266,34 @@ export default function App() {
     }
   }, []);
 
-  // Load initial data once authenticated
   useEffect(() => {
     if (!user) return;
     loadWorkspaces();
     loadTasks();
     loadAllRuns();
   }, [user, loadWorkspaces, loadTasks, loadAllRuns]);
+
+  // Auto-load run record if user lands directly on /tasks/:runId or presses F5!
+  useEffect(() => {
+    if (!user || route.kind !== 'execution') return;
+    if (activeRun && activeRun.id === route.runId) return;
+    let cancelled = false;
+    setLoadingRun(true);
+    api
+      .getRun(route.runId)
+      .then(({ run }) => {
+        if (!cancelled) setActiveRun(run);
+      })
+      .catch((err) => {
+        if (!cancelled) setBannerError((err as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRun(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, route, activeRun]);
 
   // Real-time WebSocket subscription (only when logged in)
   useEffect(() => {
@@ -152,7 +310,6 @@ export default function App() {
       if (msg.type === 'run:update' || msg.type === 'run:complete') {
         const updated = msg.payload as TestRunRecord;
 
-        // Keep global runs list synchronized
         setAllRuns((prev) => {
           const exists = prev.some((r) => r.id === updated.id);
           const summaryItem: RunListItem = {
@@ -171,6 +328,9 @@ export default function App() {
             passRate: updated.summary.passRate,
             newFailures: updated.summary.newFailures,
             label: updated.options.label,
+            envProfileName: updated.envProfileName,
+            triggeredBy: updated.triggeredBy,
+            triggerSource: updated.triggerSource,
           };
           if (exists) {
             return prev.map((r) => (r.id === updated.id ? summaryItem : r));
@@ -201,7 +361,6 @@ export default function App() {
           return;
         }
 
-        // Real-time update for currently viewed execution run
         setActiveRun((prev) => (prev && prev.id === updated.id ? updated : prev));
       } else if (msg.type === 'run:log') {
         const payload = msg.payload as { lines?: string[] };
@@ -219,7 +378,6 @@ export default function App() {
     return disconnect;
   }, [user, loadAllRuns, loadWorkspaces, showToast]);
 
-  // Project scan & presets loaders
   const refreshScan = useCallback(
     async (wsId: string, forceRescan = false) => {
       if (!wsId) return;
@@ -255,7 +413,6 @@ export default function App() {
     }
   }, []);
 
-  // Automatically load scan & presets when entering project detail
   useEffect(() => {
     if (!user || route.kind !== 'project-detail') return;
     const wsId = route.workspaceId;
@@ -265,19 +422,18 @@ export default function App() {
     loadPresets(wsId);
   }, [user, route, scanByWs, refreshScan, loadPresets]);
 
-  // Open an execution run workbench
   const openExecutionRun = useCallback(
     async (
       runId: string,
       opts: {
-        from: 'home' | 'projects' | 'tasks' | 'reports';
+        from: ExecutionOrigin;
         fromWorkspaceId?: string;
         initialTab?: 1 | 2 | 3 | 4;
         focusRunning?: boolean;
       }
     ) => {
       setBannerError('');
-      setRoute({
+      navigate({
         kind: 'execution',
         runId,
         from: opts.from,
@@ -295,12 +451,15 @@ export default function App() {
         setLoadingRun(false);
       }
     },
-    []
+    [navigate]
   );
 
-  // Start a test run from checked cases and immediately enter the execution workbench
   const startRunForWorkspace = useCallback(
-    async (workspaceId: string, targetCases: ScannedTestCase[], label?: string) => {
+    async (
+      workspaceId: string,
+      targetCases: ScannedTestCase[],
+      opts?: { label?: string; envProfileId?: string; envProfileName?: string }
+    ) => {
       if (targetCases.length === 0) return;
       const targets = targetCases.map((c) => ({
         id: c.id,
@@ -318,11 +477,15 @@ export default function App() {
           headed,
           slowMo,
           traceMode,
+          workers,
+          retries,
+          envProfileId: opts?.envProfileId,
+          envProfileName: opts?.envProfileName,
           targets,
-          label,
+          label: opts?.label,
         });
         setActiveRun(run);
-        setRoute({
+        navigate({
           kind: 'execution',
           runId: run.id,
           from: 'tasks',
@@ -341,7 +504,7 @@ export default function App() {
         setBannerError((err as Error).message);
       }
     },
-    [headed, slowMo, traceMode, loadTasks, loadAllRuns, showToast]
+    [headed, slowMo, traceMode, workers, retries, navigate, loadTasks, loadAllRuns, showToast]
   );
 
   const handleStopRun = useCallback(
@@ -357,13 +520,14 @@ export default function App() {
     [loadTasks, showToast]
   );
 
+  // In-place rerun failed cases (preserves previously passed cases in the same task!)
   const handleRerunFailed = useCallback(
     async (runId: string) => {
       setBannerError('');
       try {
-        const { run, queuePosition } = await api.rerunFailed(runId);
+        const { run, queuePosition } = await api.rerunFailed(runId, true);
         setActiveRun(run);
-        setRoute({
+        navigate({
           kind: 'execution',
           runId: run.id,
           from: 'tasks',
@@ -375,14 +539,14 @@ export default function App() {
         loadAllRuns();
         showToast(
           run.status === 'queued'
-            ? `失败用例已加入排队队列（第 #${queuePosition ?? 1} 位）`
-            : `正在重跑 ${run.cases.length} 条失败用例...`
+            ? `失败用例原地重跑已加入队列（第 #${queuePosition ?? 1} 位）`
+            : '正在原地重跑失败用例（保留已通过结果）...'
         );
       } catch (err) {
         setBannerError((err as Error).message);
       }
     },
-    [loadTasks, loadAllRuns, showToast]
+    [navigate, loadTasks, loadAllRuns, showToast]
   );
 
   const handleResumeRemaining = useCallback(
@@ -391,7 +555,7 @@ export default function App() {
       try {
         const { run, queuePosition, resumedCount } = await api.resumeRun(runId, false);
         setActiveRun(run);
-        setRoute({
+        navigate({
           kind: 'execution',
           runId: run.id,
           from: 'tasks',
@@ -404,38 +568,37 @@ export default function App() {
         showToast(
           run.status === 'queued'
             ? `剩余 ${resumedCount} 条用例已加入排队队列（#${queuePosition ?? 1}）`
-            : `已开始续跑剩余 ${resumedCount} 条用例...`
+            : `已开始原地续跑剩余 ${resumedCount} 条用例...`
+        );
+      } catch (err) {
+        setBannerError((err as Error).message);
+      }
+    },
+    [navigate, loadTasks, loadAllRuns, showToast]
+  );
+
+  // In-place single-case retest inside the existing task!
+  const handleRerunSingleCase = useCallback(
+    async (run: TestRunRecord, target: RunCaseResult) => {
+      setBannerError('');
+      try {
+        const { run: updated, queuePosition } = await api.retestCaseInPlace(
+          run.id,
+          target.caseKey
+        );
+        setActiveRun(updated);
+        loadTasks();
+        loadAllRuns();
+        showToast(
+          updated.status === 'queued'
+            ? `单条复测已加入排队队列（第 #${queuePosition ?? 1} 位）`
+            : `正在原地复测：${target.title.slice(0, 32)}...`
         );
       } catch (err) {
         setBannerError((err as Error).message);
       }
     },
     [loadTasks, loadAllRuns, showToast]
-  );
-
-  const handleRerunSingleCase = useCallback(
-    async (run: TestRunRecord, target: RunCaseResult) => {
-      const scan = scanByWs[run.workspaceId];
-      const matchedScan = scan?.cases.find(
-        (sc) =>
-          sc.caseKey === target.caseKey ||
-          (sc.title === target.title && sc.projectName === target.projectName)
-      );
-      const runTarget: ScannedTestCase = matchedScan || {
-        id: target.id,
-        caseKey: target.caseKey,
-        projectName: target.projectName,
-        file: target.file,
-        ...(target.sourceFile ? { sourceFile: target.sourceFile } : {}),
-        line: target.line,
-        column: 0,
-        title: target.title,
-        suitePath: target.suitePath,
-        tags: [],
-      };
-      await startRunForWorkspace(run.workspaceId, [runTarget], `复测：${target.title.slice(0, 32)}`);
-    },
-    [scanByWs, startRunForWorkspace]
   );
 
   const handleOpenTrace = useCallback(
@@ -479,7 +642,7 @@ export default function App() {
         if (activeRun?.id === runId) {
           setActiveRun(null);
           if (route.kind === 'execution') {
-            setRoute({ kind: route.from });
+            navigate({ kind: route.from });
           }
         }
         loadWorkspaces();
@@ -488,7 +651,7 @@ export default function App() {
         setBannerError((err as Error).message);
       }
     },
-    [activeRun, route, loadWorkspaces, showToast]
+    [activeRun, route, navigate, loadWorkspaces, showToast]
   );
 
   const handleSwitchConfig = useCallback(
@@ -526,14 +689,14 @@ export default function App() {
         await loadWorkspaces();
         await loadAllRuns();
         if (route.kind === 'project-detail' && route.workspaceId === ws.id) {
-          setRoute({ kind: 'projects' });
+          navigate({ kind: 'projects' });
         }
         showToast('已移除项目');
       } catch (err) {
         setBannerError((err as Error).message);
       }
     },
-    [loadWorkspaces, loadAllRuns, route, showToast]
+    [loadWorkspaces, loadAllRuns, route, navigate, showToast]
   );
 
   const handleLogout = useCallback(async () => {
@@ -544,10 +707,9 @@ export default function App() {
     }
     setUser(null);
     setActiveRun(null);
-    setRoute({ kind: 'home' });
-  }, []);
+    navigate({ kind: 'home' }, true);
+  }, [navigate]);
 
-  // Derived sidebar counts & active section
   const runningTasks = useMemo(() => tasks.filter((t) => t.status === 'running'), [tasks]);
   const queuedTasks = useMemo(() => tasks.filter((t) => t.status === 'queued'), [tasks]);
 
@@ -555,7 +717,9 @@ export default function App() {
     if (route.kind === 'home') return 'home';
     if (route.kind === 'projects' || route.kind === 'project-detail') return 'projects';
     if (route.kind === 'tasks') return 'tasks';
-    if (route.kind === 'reports') return 'reports';
+    if (route.kind === 'reports' || route.kind === 'report-diff') return 'reports';
+    if (route.kind === 'schedules') return 'schedules';
+    if (route.kind === 'settings') return 'settings';
     return route.from;
   }, [route]);
 
@@ -564,7 +728,6 @@ export default function App() {
     return workspaces.find((w) => w.id === route.workspaceId) || null;
   }, [route, workspaces]);
 
-  // 1. Auth loading splash
   if (authChecking) {
     return (
       <div className="flex h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
@@ -576,7 +739,6 @@ export default function App() {
     );
   }
 
-  // 2. Login Page
   if (!user) {
     return (
       <LoginPage
@@ -584,20 +746,18 @@ export default function App() {
         defaultUsername={defaultUsername}
         onSuccess={(loggedInUser) => {
           setUser(loggedInUser);
-          setRoute({ kind: 'home' });
         }}
       />
     );
   }
 
-  // 3. Authenticated Platform Shell (Left Menu + Right Functional Workspace)
   return (
     <div className="flex h-screen overflow-hidden bg-slate-950 text-slate-100">
       <AppSidebar
         activeSection={activeNavSection}
         onNavigate={(section) => {
           setBannerError('');
-          setRoute({ kind: section });
+          navigate({ kind: section });
         }}
         user={user}
         collapsed={sidebarCollapsed}
@@ -619,9 +779,7 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      {/* Right Main Area */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Global Error Banner */}
         {bannerError && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/35 bg-rose-950/70 px-5 py-2 text-xs text-rose-200">
             <div className="flex min-w-0 items-center gap-2">
@@ -637,209 +795,251 @@ export default function App() {
           </div>
         )}
 
-        {/* Active Page View */}
         <div className="flex-1 overflow-hidden">
-          {route.kind === 'home' && (
-            <HomeView
-              workspaces={workspaces}
-              tasks={tasks}
-              runs={allRuns}
-              onOpenAddProject={() => setAddModalOpen(true)}
-              onOpenProject={(wsId, tab = 'cases') =>
-                setRoute({ kind: 'project-detail', workspaceId: wsId, tab })
-              }
-              onOpenTaskExecution={(runId, focusRunning = true) =>
-                openExecutionRun(runId, {
-                  from: 'home',
-                  initialTab: 1,
-                  focusRunning,
-                })
-              }
-              onOpenReport={(runId) =>
-                openExecutionRun(runId, {
-                  from: 'home',
-                  initialTab: 3,
-                  focusRunning: false,
-                })
-              }
-              onGoSection={(section) => setRoute({ kind: section })}
-            />
-          )}
-
-          {route.kind === 'projects' && (
-            <ProjectsView
-              workspaces={workspaces}
-              scanningWsId={scanningWsId}
-              onOpenAddProject={() => setAddModalOpen(true)}
-              onOpenProject={(wsId, tab) =>
-                setRoute({ kind: 'project-detail', workspaceId: wsId, tab })
-              }
-              onSwitchConfig={handleSwitchConfig}
-              onRenameWorkspace={handleRenameWorkspace}
-              onDeleteWorkspace={handleDeleteWorkspace}
-              onRescanWorkspace={(wsId) => refreshScan(wsId, true)}
-            />
-          )}
-
-          {route.kind === 'project-detail' && activeProject && (
-            <ProjectDetailView
-              workspace={activeProject}
-              initialTab={route.tab}
-              scan={scanByWs[activeProject.id] || null}
-              scanning={scanningWsId === activeProject.id}
-              presets={presetsByWs[activeProject.id] || []}
-              runs={allRuns.filter((r) => r.workspaceId === activeProject.id)}
-              wsHasRunning={runningTasks.some((t) => t.workspaceId === activeProject.id)}
-              wsQueuedCount={queuedTasks.filter((t) => t.workspaceId === activeProject.id).length}
-              headed={headed}
-              slowMo={slowMo}
-              traceMode={traceMode}
-              onToggleHeaded={() => setHeaded((v) => !v)}
-              onToggleSlowMo={() => setSlowMo((v) => (v === 0 ? 800 : 0))}
-              onToggleTraceMode={() =>
-                setTraceMode((v) => (v === 'on' ? 'retain-on-failure' : 'on'))
-              }
-              onBack={() => setRoute({ kind: 'projects' })}
-              onSwitchConfig={(nextConfig) => handleSwitchConfig(activeProject.id, nextConfig)}
-              onRescan={() => refreshScan(activeProject.id, true)}
-              onEnvSaved={async (shouldRescan) => {
-                await loadWorkspaces();
-                if (shouldRescan) {
-                  await refreshScan(activeProject.id, true);
+          <Suspense fallback={<LazyFallback />}>
+            {route.kind === 'home' && (
+              <HomeView
+                workspaces={workspaces}
+                tasks={tasks}
+                runs={allRuns}
+                onOpenAddProject={() => setAddModalOpen(true)}
+                onOpenProject={(wsId, tab = 'cases') =>
+                  navigate({ kind: 'project-detail', workspaceId: wsId, tab })
                 }
-              }}
-              onStartTest={(targetCases, label) =>
-                startRunForWorkspace(activeProject.id, targetCases, label)
-              }
-              onCreatePreset={async (name, description, caseKeys) => {
-                await api.createPreset(activeProject.id, { name, description, caseKeys });
-                await loadPresets(activeProject.id);
-                showToast(`已保存测试套餐「${name}」`);
-              }}
-              onDeletePreset={async (presetId) => {
-                await api.deletePreset(presetId);
-                await loadPresets(activeProject.id);
-                showToast('已删除测试套餐');
-              }}
-              onOpenRun={(runId, targetTab) =>
-                openExecutionRun(runId, {
-                  from: 'projects',
-                  fromWorkspaceId: activeProject.id,
-                  initialTab: targetTab,
-                  focusRunning: false,
-                })
-              }
-              onUpdateRunLabel={handleUpdateRunLabel}
-              onDeleteRun={handleDeleteRun}
-              onStopRun={handleStopRun}
-            />
-          )}
-
-          {route.kind === 'tasks' && (
-            <TasksView
-              tasks={tasks}
-              runs={allRuns}
-              workspaces={workspaces}
-              onOpenTask={(runId, focusRunning, targetTab = 1) =>
-                openExecutionRun(runId, {
-                  from: 'tasks',
-                  initialTab: targetTab,
-                  focusRunning,
-                })
-              }
-              onStopTask={handleStopRun}
-              onRerunFailed={handleRerunFailed}
-              onResumeRun={handleResumeRemaining}
-              onDeleteRun={handleDeleteRun}
-              onGoProjects={() => setRoute({ kind: 'projects' })}
-            />
-          )}
-
-          {route.kind === 'reports' && (
-            <ReportsView
-              runs={allRuns}
-              workspaces={workspaces}
-              onOpenReport={(runId, targetTab) =>
-                openExecutionRun(runId, {
-                  from: 'reports',
-                  initialTab: targetTab,
-                  focusRunning: false,
-                })
-              }
-              onUpdateLabel={handleUpdateRunLabel}
-              onDeleteRun={handleDeleteRun}
-            />
-          )}
-
-          {route.kind === 'execution' && (
-            loadingRun && (!activeRun || activeRun.id !== route.runId) ? (
-              <div className="flex h-full items-center justify-center gap-2 text-xs text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
-                <span>正在加载测试任务详情...</span>
-              </div>
-            ) : activeRun && activeRun.id === route.runId ? (
-              <ExecutionWorkbenchView
-                run={activeRun}
-                projectRuns={allRuns.filter((r) => r.workspaceId === activeRun.workspaceId)}
-                backLabel={
-                  route.from === 'reports'
-                    ? '返回测试报告'
-                    : route.from === 'projects'
-                    ? '返回项目'
-                    : route.from === 'home'
-                    ? '返回首页'
-                    : '返回测试任务'
+                onOpenTaskExecution={(runId, focusRunning = true) =>
+                  openExecutionRun(runId, {
+                    from: 'home',
+                    initialTab: 1,
+                    focusRunning,
+                  })
                 }
-                initialTab={route.initialTab}
-                initialFocusRunning={route.focusRunning}
-                onBack={() => {
-                  if (route.from === 'projects' && route.fromWorkspaceId) {
-                    setRoute({
-                      kind: 'project-detail',
-                      workspaceId: route.fromWorkspaceId,
-                      tab: 'cases',
-                    });
-                  } else {
-                    setRoute({ kind: route.from });
+                onOpenReport={(runId) =>
+                  openExecutionRun(runId, {
+                    from: 'home',
+                    initialTab: 3,
+                    focusRunning: false,
+                  })
+                }
+                onGoSection={(section) => navigate({ kind: section })}
+              />
+            )}
+
+            {route.kind === 'projects' && (
+              <ProjectsView
+                workspaces={workspaces}
+                scanningWsId={scanningWsId}
+                onOpenAddProject={() => setAddModalOpen(true)}
+                onOpenProject={(wsId, tab) =>
+                  navigate({ kind: 'project-detail', workspaceId: wsId, tab })
+                }
+                onSwitchConfig={handleSwitchConfig}
+                onRenameWorkspace={handleRenameWorkspace}
+                onDeleteWorkspace={handleDeleteWorkspace}
+                onRescanWorkspace={(wsId) => refreshScan(wsId, true)}
+              />
+            )}
+
+            {route.kind === 'project-detail' && activeProject && (
+              <ProjectDetailView
+                workspace={activeProject}
+                initialTab={route.tab}
+                scan={scanByWs[activeProject.id] || null}
+                scanning={scanningWsId === activeProject.id}
+                presets={presetsByWs[activeProject.id] || []}
+                runs={allRuns.filter((r) => r.workspaceId === activeProject.id)}
+                wsHasRunning={runningTasks.some((t) => t.workspaceId === activeProject.id)}
+                wsQueuedCount={queuedTasks.filter((t) => t.workspaceId === activeProject.id).length}
+                headed={headed}
+                slowMo={slowMo}
+                traceMode={traceMode}
+                workers={workers}
+                retries={retries}
+                onToggleHeaded={() => setHeaded((v) => !v)}
+                onToggleSlowMo={() => setSlowMo((v) => (v === 0 ? 800 : 0))}
+                onToggleTraceMode={() =>
+                  setTraceMode((v) => (v === 'on' ? 'retain-on-failure' : 'on'))
+                }
+                onChangeWorkers={setWorkers}
+                onChangeRetries={setRetries}
+                onBack={() => navigate({ kind: 'projects' })}
+                onSwitchConfig={(nextConfig) => handleSwitchConfig(activeProject.id, nextConfig)}
+                onRescan={() => refreshScan(activeProject.id, true)}
+                onEnvSaved={async (shouldRescan) => {
+                  await loadWorkspaces();
+                  if (shouldRescan) {
+                    await refreshScan(activeProject.id, true);
                   }
                 }}
-                onGoProjectCases={(workspaceId) =>
-                  setRoute({ kind: 'project-detail', workspaceId, tab: 'cases' })
+                onStartTest={(targetCases, opts) =>
+                  startRunForWorkspace(activeProject.id, targetCases, opts)
                 }
-                onGoProjectEnv={(workspaceId) =>
-                  setRoute({ kind: 'project-detail', workspaceId, tab: 'env' })
-                }
-                onStopRun={handleStopRun}
-                onRerunFailed={handleRerunFailed}
-                onResumeRemaining={handleResumeRemaining}
-                onRerunSingleCase={handleRerunSingleCase}
-                onOpenTrace={handleOpenTrace}
-                onOpenOtherRun={(runId, targetTab) =>
+                onCreatePreset={async (name, description, caseKeys) => {
+                  await api.createPreset(activeProject.id, { name, description, caseKeys });
+                  await loadPresets(activeProject.id);
+                  showToast(`已保存测试套餐「${name}」`);
+                }}
+                onDeletePreset={async (presetId) => {
+                  await api.deletePreset(presetId);
+                  await loadPresets(activeProject.id);
+                  showToast('已删除测试套餐');
+                }}
+                onOpenRun={(runId, targetTab) =>
                   openExecutionRun(runId, {
-                    from: route.from,
-                    fromWorkspaceId: route.fromWorkspaceId,
+                    from: 'projects',
+                    fromWorkspaceId: activeProject.id,
                     initialTab: targetTab,
                     focusRunning: false,
                   })
                 }
                 onUpdateRunLabel={handleUpdateRunLabel}
                 onDeleteRun={handleDeleteRun}
+                onStopRun={handleStopRun}
               />
-            ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-slate-400">
-                <span>未找到该测试任务记录</span>
-                <button
-                  onClick={() => setRoute({ kind: 'tasks' })}
-                  className="rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-500"
-                >
-                  返回测试任务列表
-                </button>
-              </div>
-            )
-          )}
+            )}
+
+            {route.kind === 'tasks' && (
+              <TasksView
+                tasks={tasks}
+                runs={allRuns}
+                workspaces={workspaces}
+                onOpenTask={(runId, focusRunning, targetTab = 1) =>
+                  openExecutionRun(runId, {
+                    from: 'tasks',
+                    initialTab: targetTab,
+                    focusRunning,
+                  })
+                }
+                onStopTask={handleStopRun}
+                onRerunFailed={handleRerunFailed}
+                onResumeRun={handleResumeRemaining}
+                onDeleteRun={handleDeleteRun}
+                onGoProjects={() => navigate({ kind: 'projects' })}
+              />
+            )}
+
+            {route.kind === 'reports' && (
+              <ReportsView
+                runs={allRuns}
+                workspaces={workspaces}
+                onOpenReport={(runId, targetTab) =>
+                  openExecutionRun(runId, {
+                    from: 'reports',
+                    initialTab: targetTab,
+                    focusRunning: false,
+                  })
+                }
+                onCompareRuns={(baseRunId, compareRunId) =>
+                  navigate({ kind: 'report-diff', baseRunId, compareRunId })
+                }
+                onUpdateLabel={handleUpdateRunLabel}
+                onDeleteRun={handleDeleteRun}
+              />
+            )}
+
+            {route.kind === 'report-diff' && (
+              <ReportDiffView
+                baseRunId={route.baseRunId}
+                compareRunId={route.compareRunId}
+                onBack={() => navigate({ kind: 'reports' })}
+                onOpenRun={(runId) =>
+                  openExecutionRun(runId, {
+                    from: 'reports',
+                    initialTab: 3,
+                    focusRunning: false,
+                  })
+                }
+              />
+            )}
+
+            {route.kind === 'schedules' && (
+              <SchedulesView
+                workspaces={workspaces}
+                onOpenRun={(runId) =>
+                  openExecutionRun(runId, {
+                    from: 'schedules',
+                    initialTab: 1,
+                    focusRunning: true,
+                  })
+                }
+                onGoProjectCases={(wsId) =>
+                  navigate({ kind: 'project-detail', workspaceId: wsId, tab: 'cases' })
+                }
+              />
+            )}
+
+            {route.kind === 'settings' && <SettingsView currentUser={user} />}
+
+            {route.kind === 'execution' && (
+              loadingRun && (!activeRun || activeRun.id !== route.runId) ? (
+                <div className="flex h-full items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+                  <span>正在加载测试任务详情...</span>
+                </div>
+              ) : activeRun && activeRun.id === route.runId ? (
+                <ExecutionWorkbenchView
+                  run={activeRun}
+                  projectRuns={allRuns.filter((r) => r.workspaceId === activeRun.workspaceId)}
+                  backLabel={
+                    route.from === 'reports'
+                      ? '返回测试报告'
+                      : route.from === 'projects'
+                      ? '返回项目'
+                      : route.from === 'schedules'
+                      ? '返回定时巡检'
+                      : route.from === 'home'
+                      ? '返回首页'
+                      : '返回测试任务'
+                  }
+                  initialTab={route.initialTab}
+                  initialFocusRunning={route.focusRunning}
+                  onBack={() => {
+                    if (route.from === 'projects' && route.fromWorkspaceId) {
+                      navigate({
+                        kind: 'project-detail',
+                        workspaceId: route.fromWorkspaceId,
+                        tab: 'cases',
+                      });
+                    } else {
+                      navigate({ kind: route.from });
+                    }
+                  }}
+                  onGoProjectCases={(workspaceId) =>
+                    navigate({ kind: 'project-detail', workspaceId, tab: 'cases' })
+                  }
+                  onGoProjectEnv={(workspaceId) =>
+                    navigate({ kind: 'project-detail', workspaceId, tab: 'env' })
+                  }
+                  onStopRun={handleStopRun}
+                  onRerunFailed={handleRerunFailed}
+                  onResumeRemaining={handleResumeRemaining}
+                  onRerunSingleCase={handleRerunSingleCase}
+                  onOpenTrace={handleOpenTrace}
+                  onOpenOtherRun={(runId, targetTab) =>
+                    openExecutionRun(runId, {
+                      from: route.from,
+                      fromWorkspaceId: route.fromWorkspaceId,
+                      initialTab: targetTab,
+                      focusRunning: false,
+                    })
+                  }
+                  onUpdateRunLabel={handleUpdateRunLabel}
+                  onDeleteRun={handleDeleteRun}
+                />
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-slate-400">
+                  <span>未找到该测试任务记录</span>
+                  <button
+                    onClick={() => navigate({ kind: 'tasks' })}
+                    className="rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-500"
+                  >
+                    返回测试任务列表
+                  </button>
+                </div>
+              )
+            )}
+          </Suspense>
         </div>
 
-        {/* Floating Toast */}
         {toast && (
           <div className="pointer-events-none fixed bottom-5 right-5 z-50 rounded-lg border border-emerald-500/40 bg-slate-900/95 px-4 py-2.5 text-xs font-medium text-emerald-300 shadow-2xl">
             {toast}
@@ -847,13 +1047,12 @@ export default function App() {
         )}
       </div>
 
-      {/* Global Modals */}
       <AddWorkspaceModal
         open={addModalOpen}
         onClose={() => setAddModalOpen(false)}
         onCreated={async (ws) => {
           await loadWorkspaces();
-          setRoute({ kind: 'project-detail', workspaceId: ws.id, tab: 'cases' });
+          navigate({ kind: 'project-detail', workspaceId: ws.id, tab: 'cases' });
           await refreshScan(ws.id, true);
           showToast(`已添加项目「${ws.name}」`);
         }}

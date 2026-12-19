@@ -6,30 +6,66 @@ import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { RunOptions, WorkspaceOverview, WsServerMessage } from '../shared/types.js';
+import type {
+  AuthUser,
+  NotificationWebhook,
+  RunCaseTarget,
+  RunOptions,
+  ScheduledJob,
+  WorkspaceOverview,
+  WsServerMessage,
+} from '../shared/types.js';
 import {
+  authenticateApiToken,
   authenticateUser,
+  closeDatabase,
+  createApiToken,
+  createEnvProfile,
   createPreset,
+  createScheduledJob,
   createSession,
+  createUser,
+  createWebhook,
   createWorkspace,
+  deleteApiToken,
+  deleteEnvProfile,
   deletePreset,
   deleteRunRecord,
+  deleteScheduledJob,
   deleteSession,
+  deleteUser,
+  deleteWebhook,
   deleteWorkspace,
+  getDbInfo,
+  getEnvProfile,
+  getPreset,
   getRunRecord,
+  getScheduledJob,
   getSessionUser,
+  getWebhook,
   getWorkspace,
   getWorkspaceScan,
+  initDatabase,
   isUsingDefaultAdminAccount,
+  listApiTokens,
+  listEnvProfiles,
   listPresets,
+  listRecentCompletedRunRecords,
   listRuns,
+  listScheduledJobs,
+  listUsers,
+  listWebhooks,
   listWorkspaces,
-  markStaleRunningRunsAsStopped,
   RUNS_DIR,
+  saveRetentionPolicy,
   saveWorkspaceScan,
   STUDIO_ROOT,
+  updateEnvProfile,
   updateRunLabel,
+  updateScheduledJob,
+  updateUser,
   updateUserPassword,
+  updateWebhook,
   updateWorkspace,
 } from './db.js';
 import { PlaywrightRunnerService } from './services/playwright-runner.js';
@@ -54,11 +90,24 @@ import { exportRunAsHtml, exportRunAsMarkdown } from './services/report-exporter
 import { getTraceFrameBuffer, getTraceFrames } from './services/trace-frames.js';
 import { extractRunApiCalls } from './services/trace-audit.js';
 import { enrichRunWithBusinessDocs } from './services/case-doc-extractor.js';
+import { computeRunDiff } from './services/run-diff.js';
+import { sendTestWebhookPing } from './services/notifier.js';
+import {
+  computeNextRunAt,
+  CronSchedulerService,
+  validateCronExpr,
+} from './services/scheduler.js';
+import {
+  getDiskUsageSummary,
+  runRetentionCleanup,
+  startAutoRetentionScheduler,
+} from './services/retention.js';
+import { computeFlakyAnalytics } from './services/analytics.js';
 
 const PORT = Number(process.env.STUDIO_PORT || 9527);
 const HOST = process.env.STUDIO_HOST || '127.0.0.1';
 
-markStaleRunningRunsAsStopped();
+type AuthedRequest = express.Request & { authUser?: AuthUser };
 
 const app = express();
 app.use(cors({ origin: true, credentials: true }));
@@ -100,31 +149,35 @@ function clearSessionCookie(res: express.Response): void {
   );
 }
 
+function getRequestBaseUrl(req: express.Request): string {
+  const host = req.get('host');
+  if (host) {
+    const proto = req.protocol || 'http';
+    return `${proto}://${host}`;
+  }
+  return `http://127.0.0.1:${PORT}`;
+}
+
+function paramStr(v: string | string[] | undefined): string {
+  return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+}
+
+function requireAdmin(req: AuthedRequest, res: express.Response): AuthUser | null {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ error: '未登录' });
+    return null;
+  }
+  if (user.role !== 'admin') {
+    res.status(403).json({ error: '需要管理员权限才能执行此操作' });
+    return null;
+  }
+  return user;
+}
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 const wsClients = new Set<WebSocket>();
-
-wss.on('connection', (socket, req) => {
-  const token = extractSessionTokenFromHeaders(req.headers);
-  const user = getSessionUser(token);
-  if (!user) {
-    socket.close(4401, 'Unauthorized');
-    return;
-  }
-  wsClients.add(socket);
-  socket.on('close', () => wsClients.delete(socket));
-  try {
-    const initMsg: WsServerMessage = {
-      type: 'tasks:update',
-      runId: '',
-      workspaceId: '',
-      payload: { tasks: runner.listTasks() },
-    };
-    socket.send(JSON.stringify(initMsg));
-  } catch {
-    // ignore
-  }
-});
 
 function broadcast(msg: WsServerMessage): void {
   const data = JSON.stringify(msg);
@@ -136,28 +189,67 @@ function broadcast(msg: WsServerMessage): void {
 }
 
 const runner = new PlaywrightRunnerService(broadcast);
+const scheduler = new CronSchedulerService(runner);
 
-// Health check
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, host: HOST, port: PORT, studioRoot: STUDIO_ROOT });
+wss.on('connection', async (socket, req) => {
+  try {
+    const token = extractSessionTokenFromHeaders(req.headers);
+    const user = await getSessionUser(token);
+    if (!user) {
+      socket.close(4401, 'Unauthorized');
+      return;
+    }
+    wsClients.add(socket);
+    socket.on('close', () => wsClients.delete(socket));
+    const tasks = await runner.listTasks();
+    const initMsg: WsServerMessage = {
+      type: 'tasks:update',
+      runId: '',
+      workspaceId: '',
+      payload: { tasks },
+    };
+    if (socket.readyState === 1) {
+      socket.send(JSON.stringify(initMsg));
+    }
+  } catch {
+    try {
+      socket.close(1011, 'Internal error');
+    } catch {
+      // ignore
+    }
+  }
 });
 
-// Authentication endpoints
-app.get('/api/auth/status', (req, res) => {
-  const token = extractSessionTokenFromHeaders(req.headers);
-  const user = getSessionUser(token);
-  const defaults = isUsingDefaultAdminAccount();
-  res.json({
-    authenticated: Boolean(user),
-    user,
-    usingDefaultAdmin: defaults.usingDefaultAdmin,
-    defaultUsername: defaults.defaultUsername,
-  });
+// ============================================================
+// Public Health & Authentication Endpoints
+// ============================================================
+
+app.get('/api/health', async (_req, res) => {
+  const dbInfo = await getDbInfo();
+  res.json({ ok: true, host: HOST, port: PORT, studioRoot: STUDIO_ROOT, db: dbInfo });
 });
 
-app.get('/api/auth/me', (req, res) => {
+app.get('/api/auth/status', async (req, res) => {
+  try {
+    const token = extractSessionTokenFromHeaders(req.headers);
+    const [user, defaults] = await Promise.all([
+      getSessionUser(token),
+      isUsingDefaultAdminAccount(),
+    ]);
+    res.json({
+      authenticated: Boolean(user),
+      user,
+      usingDefaultAdmin: defaults.usingDefaultAdmin,
+      defaultUsername: defaults.defaultUsername,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/auth/me', async (req, res) => {
   const token = extractSessionTokenFromHeaders(req.headers);
-  const user = getSessionUser(token);
+  const user = await getSessionUser(token);
   if (!user) {
     res.status(401).json({ error: '登录已失效，请重新登录' });
     return;
@@ -165,48 +257,86 @@ app.get('/api/auth/me', (req, res) => {
   res.json({ user });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const { username, password, remember } = req.body as {
-    username?: string;
-    password?: string;
-    remember?: boolean;
-  };
-  if (!username?.trim() || !password) {
-    res.status(400).json({ error: '请输入账号和密码' });
-    return;
+// Sliding-window login rate limiter (10 failed attempts per 5 minutes per IP + username)
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+const loginFailures = new Map<string, number[]>();
+
+function isLoginRateLimited(key: string): boolean {
+  const now = Date.now();
+  const list = (loginFailures.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+  if (list.length === 0) loginFailures.delete(key);
+  else loginFailures.set(key, list);
+  return list.length >= LOGIN_MAX_FAILS;
+}
+
+function recordLoginFailure(key: string): void {
+  const now = Date.now();
+  const list = (loginFailures.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+  list.push(now);
+  loginFailures.set(key, list);
+}
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { username, password, remember } = req.body as {
+      username?: string;
+      password?: string;
+      remember?: boolean;
+    };
+    if (!username?.trim() || !password) {
+      res.status(400).json({ error: '请输入账号和密码' });
+      return;
+    }
+    const rateKey = `${req.ip || 'local'}::${username.trim().toLowerCase()}`;
+    if (isLoginRateLimited(rateKey)) {
+      res.status(429).json({ error: '密码错误次数过多，请 5 分钟后再试' });
+      return;
+    }
+    const user = await authenticateUser(username, password);
+    if (!user) {
+      recordLoginFailure(rateKey);
+      res.status(401).json({ error: '账号或密码错误，或账号已被禁用' });
+      return;
+    }
+    loginFailures.delete(rateKey);
+    const ttlDays = remember === false ? 1 : 14;
+    const session = await createSession(user.id, ttlDays);
+    setSessionCookie(res, session.token, ttlDays);
+    res.json({ user, token: session.token, expiresAt: session.expiresAt });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
   }
-  const user = authenticateUser(username, password);
-  if (!user) {
-    res.status(401).json({ error: '账号或密码错误' });
-    return;
-  }
-  const ttlDays = remember === false ? 1 : 14;
-  const session = createSession(user.id, ttlDays);
-  setSessionCookie(res, session.token, ttlDays);
-  res.json({ user, token: session.token, expiresAt: session.expiresAt });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
   const token = extractSessionTokenFromHeaders(req.headers);
-  deleteSession(token);
+  await deleteSession(token).catch(() => {});
   clearSessionCookie(res);
   res.json({ ok: true });
 });
 
-// Protect all other /api/* routes with session auth
-app.use('/api', (req, res, next) => {
-  const token = extractSessionTokenFromHeaders(req.headers);
-  const user = getSessionUser(token);
-  if (!user) {
-    res.status(401).json({ error: '未登录或登录已过期，请重新登录' });
-    return;
+// Protect all other /api/* routes with session cookie OR CI/CD Bearer API token (`ats_...`)
+app.use('/api', async (req: AuthedRequest, res, next) => {
+  try {
+    const token = extractSessionTokenFromHeaders(req.headers);
+    const user =
+      token && token.startsWith('ats_')
+        ? await authenticateApiToken(token)
+        : await getSessionUser(token);
+    if (!user) {
+      res.status(401).json({ error: '未登录或令牌无效，请重新登录' });
+      return;
+    }
+    req.authUser = user;
+    next();
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
   }
-  (req as express.Request & { authUser?: typeof user }).authUser = user;
-  next();
 });
 
-app.post('/api/auth/change-password', (req, res) => {
-  const authUser = (req as express.Request & { authUser?: { id: string } }).authUser;
+app.post('/api/auth/change-password', async (req: AuthedRequest, res) => {
+  const authUser = req.authUser;
   if (!authUser) {
     res.status(401).json({ error: '未登录' });
     return;
@@ -215,7 +345,7 @@ app.post('/api/auth/change-password', (req, res) => {
     currentPassword?: string;
     newPassword?: string;
   };
-  const result = updateUserPassword(authUser.id, currentPassword || '', newPassword || '');
+  const result = await updateUserPassword(authUser.id, currentPassword || '', newPassword || '');
   if (!result.ok) {
     res.status(400).json({ error: result.error || '密码修改失败' });
     return;
@@ -223,7 +353,10 @@ app.post('/api/auth/change-password', (req, res) => {
   res.json({ ok: true });
 });
 
-// Filesystem browsing & Windows native folder picker
+// ============================================================
+// Filesystem Browsing & Native Picker
+// ============================================================
+
 app.get('/api/fs/browse', (req, res) => {
   const queryPath = typeof req.query.path === 'string' ? req.query.path : undefined;
   res.json(browseDirectory(queryPath));
@@ -264,73 +397,91 @@ app.get('/api/fs/inspect', (req, res) => {
   });
 });
 
-// Workspaces CRUD (with rich overview metadata)
-app.get('/api/workspaces', (_req, res) => {
-  const list = listWorkspaces();
-  const overviews: WorkspaceOverview[] = list.map((ws) => {
-    const configFiles = findPlaywrightConfigs(ws.rootPath);
-    const envFiles = findWorkspaceEnvFiles(ws.rootPath);
-    const cliInfo = findPlaywrightCli(ws.rootPath);
-    const scan = getWorkspaceScan(ws.id);
-    const enrichedCases = scan ? enrichScannedCases(ws.rootPath, scan.cases) : [];
-    const businessCases = enrichedCases.filter((c) => c.kind !== 'setup').length;
-    const recent = listRuns(ws.id, 1)[0];
-    const activeEnvCount = (ws.envVars || []).filter((v) => v.enabled && v.key.trim()).length;
-    return {
-      ...ws,
-      configFiles,
-      envFiles,
-      activeEnvCount,
-      hasPlaywrightPkg: Boolean(cliInfo),
-      playwrightResolvedFrom: cliInfo?.resolvedFrom ?? null,
-      isMonorepoHoisted: cliInfo?.isHoisted ?? false,
-      totalCases: enrichedCases.length,
-      businessCases,
-      lastRunStatus: recent?.status,
-      lastRunPassRate: recent?.passRate,
-      lastRunAt: recent?.startedAt ?? null,
+// ============================================================
+// Workspaces CRUD & Env / Multi-Env Profiles
+// ============================================================
+
+app.get('/api/workspaces', async (_req, res) => {
+  try {
+    const list = await listWorkspaces();
+    const overviews: WorkspaceOverview[] = await Promise.all(
+      list.map(async (ws) => {
+        const configFiles = findPlaywrightConfigs(ws.rootPath);
+        const envFiles = findWorkspaceEnvFiles(ws.rootPath);
+        const cliInfo = findPlaywrightCli(ws.rootPath);
+        const [scan, recentList, envProfiles] = await Promise.all([
+          getWorkspaceScan(ws.id),
+          listRuns(ws.id, 1),
+          listEnvProfiles(ws.id),
+        ]);
+        const enrichedCases = scan ? enrichScannedCases(ws.rootPath, scan.cases) : [];
+        const businessCases = enrichedCases.filter((c) => c.kind !== 'setup').length;
+        const recent = recentList[0];
+        const activeEnvCount = (ws.envVars || []).filter((v) => v.enabled && v.key.trim()).length;
+        return {
+          ...ws,
+          configFiles,
+          envFiles,
+          envProfiles,
+          activeEnvCount,
+          hasPlaywrightPkg: Boolean(cliInfo),
+          playwrightResolvedFrom: cliInfo?.resolvedFrom ?? null,
+          isMonorepoHoisted: cliInfo?.isHoisted ?? false,
+          totalCases: enrichedCases.length,
+          businessCases,
+          lastRunStatus: recent?.status,
+          lastRunPassRate: recent?.passRate,
+          lastRunAt: recent?.startedAt ?? null,
+        };
+      })
+    );
+    res.json({ workspaces: overviews });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/workspaces', async (req, res) => {
+  try {
+    const { name, rootPath, configFile, envFile, envVars } = req.body as {
+      name?: string;
+      rootPath?: string;
+      configFile?: string;
+      envFile?: string;
+      envVars?: unknown;
     };
-  });
-  res.json({ workspaces: overviews });
-});
-
-app.post('/api/workspaces', (req, res) => {
-  const { name, rootPath, configFile, envFile, envVars } = req.body as {
-    name?: string;
-    rootPath?: string;
-    configFile?: string;
-    envFile?: string;
-    envVars?: unknown;
-  };
-  if (!rootPath || !fs.existsSync(rootPath)) {
-    res.status(400).json({ error: '请选择有效的本地测试文件夹路径。' });
-    return;
-  }
-  const resolvedRoot = path.resolve(rootPath);
-  const configs = findPlaywrightConfigs(resolvedRoot);
-  const chosenConfig = configFile || configs[0] || '';
-  if (!chosenConfig) {
-    res.status(400).json({
-      error: '该文件夹下未检测到 playwright*.config.{ts,js,mjs,cjs} 配置文件，请确认是否为 Playwright 项目。',
+    if (!rootPath || !fs.existsSync(rootPath)) {
+      res.status(400).json({ error: '请选择有效的本地测试文件夹路径。' });
+      return;
+    }
+    const resolvedRoot = path.resolve(rootPath);
+    const configs = findPlaywrightConfigs(resolvedRoot);
+    const chosenConfig = configFile || configs[0] || '';
+    if (!chosenConfig) {
+      res.status(400).json({
+        error: '该文件夹下未检测到 playwright*.config.{ts,js,mjs,cjs} 配置文件，请确认是否为 Playwright 项目。',
+      });
+      return;
+    }
+    const now = new Date().toISOString();
+    const ws = await createWorkspace({
+      id: `ws-${crypto.randomBytes(4).toString('hex')}`,
+      name: (name || path.basename(resolvedRoot)).trim(),
+      rootPath: resolvedRoot,
+      configFile: chosenConfig,
+      envFile: typeof envFile === 'string' ? envFile.trim() : '',
+      envVars: sanitizeEnvVars(envVars),
+      createdAt: now,
+      updatedAt: now,
+      lastScannedAt: null,
     });
-    return;
+    res.status(201).json({ workspace: ws });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
   }
-  const now = new Date().toISOString();
-  const ws = createWorkspace({
-    id: `ws-${crypto.randomBytes(4).toString('hex')}`,
-    name: (name || path.basename(resolvedRoot)).trim(),
-    rootPath: resolvedRoot,
-    configFile: chosenConfig,
-    envFile: typeof envFile === 'string' ? envFile.trim() : '',
-    envVars: sanitizeEnvVars(envVars),
-    createdAt: now,
-    updatedAt: now,
-    lastScannedAt: null,
-  });
-  res.status(201).json({ workspace: ws });
 });
 
-app.patch('/api/workspaces/:id', (req, res) => {
+app.patch('/api/workspaces/:id', async (req, res) => {
   const { name, configFile, envFile, envVars } = req.body as {
     name?: string;
     configFile?: string;
@@ -343,7 +494,7 @@ app.patch('/api/workspaces/:id', (req, res) => {
   if (envFile !== undefined) patch.envFile = envFile.trim();
   if (envVars !== undefined) patch.envVars = sanitizeEnvVars(envVars);
 
-  const updated = updateWorkspace(req.params.id, patch);
+  const updated = await updateWorkspace(req.params.id, patch);
   if (!updated) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -351,29 +502,30 @@ app.patch('/api/workspaces/:id', (req, res) => {
   res.json({ workspace: updated });
 });
 
-// Workspace environment variables (.env file + custom KV overrides)
-app.get('/api/workspaces/:id/env', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+app.get('/api/workspaces/:id/env', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
   }
   const envFiles = findWorkspaceEnvFiles(ws.rootPath);
+  const envProfiles = await listEnvProfiles(ws.id);
   res.json({
     envFile: ws.envFile || '',
     envVars: ws.envVars || [],
     envFiles,
+    envProfiles,
   });
 });
 
-app.put('/api/workspaces/:id/env', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+app.put('/api/workspaces/:id/env', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
   }
   const { envFile, envVars } = req.body as { envFile?: string; envVars?: unknown };
-  const updated = updateWorkspace(ws.id, {
+  const updated = await updateWorkspace(ws.id, {
     envFile: typeof envFile === 'string' ? envFile.trim() : '',
     envVars: sanitizeEnvVars(envVars),
   });
@@ -383,8 +535,79 @@ app.put('/api/workspaces/:id/env', (req, res) => {
   });
 });
 
-app.post('/api/workspaces/:id/env-files/read', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+// Multi-Environment Profiles CRUD
+app.get('/api/workspaces/:id/env-profiles', async (req, res) => {
+  const profiles = await listEnvProfiles(req.params.id);
+  res.json({ profiles });
+});
+
+app.post('/api/workspaces/:id/env-profiles', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
+  if (!ws) {
+    res.status(404).json({ error: '工作区不存在' });
+    return;
+  }
+  const { name, description, envFile, envVars, isDefault } = req.body as {
+    name?: string;
+    description?: string;
+    envFile?: string;
+    envVars?: unknown;
+    isDefault?: boolean;
+  };
+  if (!name?.trim()) {
+    res.status(400).json({ error: '请输入环境方案名称（如：测试环境 / 预发环境）' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const profile = await createEnvProfile({
+    id: `envp-${crypto.randomBytes(4).toString('hex')}`,
+    workspaceId: ws.id,
+    name: name.trim(),
+    description: (description || '').trim(),
+    envFile: typeof envFile === 'string' ? envFile.trim() : '',
+    envVars: sanitizeEnvVars(envVars),
+    isDefault: Boolean(isDefault),
+    createdAt: now,
+    updatedAt: now,
+  });
+  res.status(201).json({ profile });
+});
+
+app.put('/api/workspaces/:id/env-profiles/:profileId', async (req, res) => {
+  const existing = await getEnvProfile(req.params.profileId);
+  if (!existing || existing.workspaceId !== req.params.id) {
+    res.status(404).json({ error: '环境方案不存在' });
+    return;
+  }
+  const { name, description, envFile, envVars, isDefault } = req.body as {
+    name?: string;
+    description?: string;
+    envFile?: string;
+    envVars?: unknown;
+    isDefault?: boolean;
+  };
+  const updated = await updateEnvProfile(existing.id, {
+    ...(name !== undefined ? { name: name.trim() } : {}),
+    ...(description !== undefined ? { description: description.trim() } : {}),
+    ...(envFile !== undefined ? { envFile: envFile.trim() } : {}),
+    ...(envVars !== undefined ? { envVars: sanitizeEnvVars(envVars) } : {}),
+    ...(isDefault !== undefined ? { isDefault: Boolean(isDefault) } : {}),
+  });
+  res.json({ profile: updated });
+});
+
+app.delete('/api/workspaces/:id/env-profiles/:profileId', async (req, res) => {
+  const existing = await getEnvProfile(req.params.profileId);
+  if (!existing || existing.workspaceId !== req.params.id) {
+    res.status(404).json({ error: '环境方案不存在' });
+    return;
+  }
+  const ok = await deleteEnvProfile(existing.id);
+  res.json({ ok });
+});
+
+app.post('/api/workspaces/:id/env-files/read', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -402,8 +625,8 @@ app.post('/api/workspaces/:id/env-files/read', (req, res) => {
   }
 });
 
-app.get('/api/workspaces/:id/env-files/content', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+app.get('/api/workspaces/:id/env-files/content', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -421,8 +644,8 @@ app.get('/api/workspaces/:id/env-files/content', (req, res) => {
   }
 });
 
-app.put('/api/workspaces/:id/env-files/content', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+app.put('/api/workspaces/:id/env-files/content', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -441,8 +664,8 @@ app.put('/api/workspaces/:id/env-files/content', (req, res) => {
   }
 });
 
-app.delete('/api/workspaces/:id', (req, res) => {
-  const deleted = deleteWorkspace(req.params.id);
+app.delete('/api/workspaces/:id', async (req, res) => {
+  const deleted = await deleteWorkspace(req.params.id);
   if (!deleted) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -450,16 +673,18 @@ app.delete('/api/workspaces/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// Scan workspace tests
-app.get('/api/workspaces/:id/scan', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+// ============================================================
+// Scan & Presets
+// ============================================================
+
+app.get('/api/workspaces/:id/scan', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
   }
-  const cached = getWorkspaceScan(ws.id);
+  const cached = await getWorkspaceScan(ws.id);
   const configs = findPlaywrightConfigs(ws.rootPath);
-  // Invalidate pre-v2 scan caches that recorded helper files instead of spec entry files
   const isFreshSchema = cached && (cached.scanVersion ?? 1) >= CURRENT_SCAN_VERSION;
   const enrichedScan = isFreshSchema
     ? {
@@ -470,13 +695,27 @@ app.get('/api/workspaces/:id/scan', (req, res) => {
   res.json({ scan: enrichedScan, configFiles: configs });
 });
 
-// Test Presets (测试套餐) CRUD
-app.get('/api/workspaces/:id/presets', (req, res) => {
-  res.json({ presets: listPresets(req.params.id) });
+app.post('/api/workspaces/:id/scan', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
+  if (!ws) {
+    res.status(404).json({ error: '工作区不存在' });
+    return;
+  }
+  try {
+    const scan = await scanWorkspace(ws);
+    await saveWorkspaceScan(scan);
+    res.json({ scan });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
 });
 
-app.post('/api/workspaces/:id/presets', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+app.get('/api/workspaces/:id/presets', async (req, res) => {
+  res.json({ presets: await listPresets(req.params.id) });
+});
+
+app.post('/api/workspaces/:id/presets', async (req, res) => {
+  const ws = await getWorkspace(req.params.id);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -495,7 +734,7 @@ app.post('/api/workspaces/:id/presets', (req, res) => {
     return;
   }
   const now = new Date().toISOString();
-  const preset = createPreset({
+  const preset = await createPreset({
     id: `preset-${crypto.randomBytes(4).toString('hex')}`,
     workspaceId: ws.id,
     name: name.trim(),
@@ -507,51 +746,58 @@ app.post('/api/workspaces/:id/presets', (req, res) => {
   res.status(201).json({ preset });
 });
 
-app.delete('/api/presets/:presetId', (req, res) => {
-  const ok = deletePreset(req.params.presetId);
+app.delete('/api/presets/:presetId', async (req, res) => {
+  const ok = await deletePreset(req.params.presetId);
   res.json({ ok });
 });
 
-app.post('/api/workspaces/:id/scan', async (req, res) => {
-  const ws = getWorkspace(req.params.id);
-  if (!ws) {
-    res.status(404).json({ error: '工作区不存在' });
+// ============================================================
+// Tasks, Runs, Report Diff, In-Place Resume / Rerun / Retest
+// ============================================================
+
+app.get('/api/tasks', async (req, res) => {
+  const limit = req.query.limit ? Number(req.query.limit) : 30;
+  res.json({ tasks: await runner.listTasks(limit) });
+});
+
+app.get('/api/runs', async (req, res) => {
+  const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
+  const limit = req.query.limit ? Number(req.query.limit) : 100;
+  res.json({ runs: await listRuns(workspaceId, limit) });
+});
+
+// Must come BEFORE /api/runs/:runId
+app.get('/api/runs/compare', async (req, res) => {
+  const baseId = typeof req.query.base === 'string' ? req.query.base.trim() : '';
+  const compareId = typeof req.query.compare === 'string' ? req.query.compare.trim() : '';
+  if (!baseId || !compareId) {
+    res.status(400).json({ error: '请提供要对比的两次运行 ID（base 与 compare）' });
     return;
   }
-  try {
-    const scan = await scanWorkspace(ws);
-    saveWorkspaceScan(scan);
-    res.json({ scan });
-  } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+  const [baseRun, compareRun] = await Promise.all([
+    runner.getLiveRun(baseId),
+    runner.getLiveRun(compareId),
+  ]);
+  if (!baseRun || !compareRun) {
+    res.status(404).json({ error: '未找到要对比的测试运行记录' });
+    return;
   }
+  res.json(computeRunDiff(baseRun, compareRun));
 });
 
-// Runs management
-app.get('/api/tasks', (req, res) => {
-  const limit = req.query.limit ? Number(req.query.limit) : 12;
-  res.json({ tasks: runner.listTasks(limit) });
-});
-
-app.get('/api/runs', (req, res) => {
-  const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
-  const limit = req.query.limit ? Number(req.query.limit) : 30;
-  res.json({ runs: listRuns(workspaceId, limit) });
-});
-
-app.get('/api/runs/:runId', (req, res) => {
-  const run = runner.getLiveRun(req.params.runId);
+app.get('/api/runs/:runId', async (req, res) => {
+  const run = await runner.getLiveRun(req.params.runId);
   if (!run) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
   }
-  const ws = getWorkspace(run.workspaceId);
+  const ws = await getWorkspace(run.workspaceId);
   res.json({ run: ws ? enrichRunWithBusinessDocs(run, ws.rootPath) : run });
 });
 
-app.patch('/api/runs/:runId', (req, res) => {
+app.patch('/api/runs/:runId', async (req, res) => {
   const { label } = req.body as { label?: string };
-  const ok = updateRunLabel(req.params.runId, String(label ?? ''));
+  const ok = await updateRunLabel(req.params.runId, String(label ?? ''));
   if (!ok) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
@@ -559,15 +805,18 @@ app.patch('/api/runs/:runId', (req, res) => {
   res.json({ ok: true });
 });
 
-app.delete('/api/runs/:runId', (req, res) => {
-  const live = runner.getLiveRun(req.params.runId);
+app.delete('/api/runs/:runId', async (req, res) => {
+  const live = await runner.getLiveRun(req.params.runId);
   if (live && (live.status === 'running' || live.status === 'queued')) {
     res.status(409).json({
-      error: live.status === 'queued' ? '该任务正在排队中，请先取消排队后再删除。' : '该记录正在执行中，请先停止后再删除。',
+      error:
+        live.status === 'queued'
+          ? '该任务正在排队中，请先取消排队后再删除。'
+          : '该记录正在执行中，请先停止后再删除。',
     });
     return;
   }
-  const ok = deleteRunRecord(req.params.runId);
+  const ok = await deleteRunRecord(req.params.runId);
   if (!ok) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
@@ -575,8 +824,8 @@ app.delete('/api/runs/:runId', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/workspaces/:id/runs', (req, res) => {
-  const ws = getWorkspace(req.params.id);
+app.post('/api/workspaces/:id/runs', async (req: AuthedRequest, res) => {
+  const ws = await getWorkspace(paramStr(req.params.id));
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -587,7 +836,16 @@ app.post('/api/workspaces/:id/runs', (req, res) => {
     return;
   }
   try {
-    const run = runner.startRun(ws, options);
+    const envProfile = options.envProfileId
+      ? await getEnvProfile(options.envProfileId)
+      : null;
+    const triggeredBy = req.authUser?.displayName || req.authUser?.username || 'admin';
+    const run = await runner.startRun(ws, options, {
+      triggeredBy,
+      triggerSource: 'manual',
+      envProfile: envProfile || undefined,
+      baseUrl: getRequestBaseUrl(req),
+    });
     const queuePosition = runner.getQueuePosition(ws.id, run.id);
     res.status(201).json({ run, queuePosition });
   } catch (err) {
@@ -595,23 +853,24 @@ app.post('/api/workspaces/:id/runs', (req, res) => {
   }
 });
 
-app.post('/api/runs/:runId/stop', (req, res) => {
-  const stopped = runner.stopRun(req.params.runId);
+app.post('/api/runs/:runId/stop', async (req, res) => {
+  const stopped = await runner.stopRun(req.params.runId);
   res.json({ ok: stopped });
 });
 
-app.post('/api/runs/:runId/rerun-failed', (req, res) => {
-  const oldRun = runner.getLiveRun(req.params.runId);
+app.post('/api/runs/:runId/rerun-failed', async (req: AuthedRequest, res) => {
+  const oldRun = await runner.getLiveRun(paramStr(req.params.runId));
   if (!oldRun) {
     res.status(404).json({ error: '原运行记录不存在' });
     return;
   }
-  const ws = getWorkspace(oldRun.workspaceId);
+  const ws = await getWorkspace(oldRun.workspaceId);
   if (!ws) {
     res.status(404).json({ error: '所属工作区不存在' });
     return;
   }
-  const failedTargets = oldRun.cases
+  const inPlace = (req.body as { inPlace?: boolean } | undefined)?.inPlace !== false;
+  const failedTargets: RunCaseTarget[] = oldRun.cases
     .filter((c) => c.status === 'failed' || c.status === 'timedOut')
     .map((c) => ({
       id: c.id,
@@ -627,21 +886,96 @@ app.post('/api/runs/:runId/rerun-failed', (req, res) => {
     res.status(400).json({ error: '本次运行没有失败用例需要重跑。' });
     return;
   }
+  const triggeredBy = req.authUser?.displayName || req.authUser?.username || 'admin';
   try {
-    const run = runner.startRun(ws, {
-      ...oldRun.options,
-      targets: failedTargets,
-      label: `重跑失败 (${failedTargets.length} 条)`,
-    });
+    if (inPlace) {
+      const run = await runner.resumeRun(ws, oldRun, failedTargets, {
+        includeFailed: true,
+        actionLabel: `原地重跑失败用例 (${failedTargets.length} 条)`,
+        triggeredBy,
+        triggerSource: 'rerun',
+        baseUrl: getRequestBaseUrl(req),
+      });
+      const queuePosition = runner.getQueuePosition(ws.id, run.id);
+      res.status(200).json({ run, queuePosition, inPlace: true, rerunCount: failedTargets.length });
+      return;
+    }
+
+    const run = await runner.startRun(
+      ws,
+      {
+        ...oldRun.options,
+        targets: failedTargets,
+        label: `重跑失败 (${failedTargets.length} 条)`,
+      },
+      {
+        triggeredBy,
+        triggerSource: 'rerun',
+        baseUrl: getRequestBaseUrl(req),
+      }
+    );
     const queuePosition = runner.getQueuePosition(ws.id, run.id);
-    res.status(201).json({ run, queuePosition });
+    res.status(201).json({ run, queuePosition, inPlace: false, rerunCount: failedTargets.length });
   } catch (err) {
     res.status(409).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/runs/:runId/resume', (req, res) => {
-  const oldRun = runner.getLiveRun(req.params.runId);
+// In-place single-case retest inside the existing run record
+app.post('/api/runs/:runId/retest-case', async (req: AuthedRequest, res) => {
+  const oldRun = await runner.getLiveRun(paramStr(req.params.runId));
+  if (!oldRun) {
+    res.status(404).json({ error: '原运行记录不存在' });
+    return;
+  }
+  const ws = await getWorkspace(oldRun.workspaceId);
+  if (!ws) {
+    res.status(404).json({ error: '所属工作区不存在' });
+    return;
+  }
+  const { caseKey } = req.body as { caseKey?: string };
+  if (!caseKey?.trim()) {
+    res.status(400).json({ error: '请指定要复测的用例标识' });
+    return;
+  }
+  const target = oldRun.cases.find((c) => c.caseKey === caseKey || c.id === caseKey);
+  if (!target) {
+    res.status(404).json({ error: '未在当前任务中找到该用例' });
+    return;
+  }
+  const triggeredBy = req.authUser?.displayName || req.authUser?.username || 'admin';
+  try {
+    const run = await runner.resumeRun(
+      ws,
+      oldRun,
+      [
+        {
+          id: target.id,
+          caseKey: target.caseKey,
+          projectName: target.projectName,
+          file: target.file,
+          ...(target.sourceFile ? { sourceFile: target.sourceFile } : {}),
+          line: target.line,
+          title: target.title,
+          suitePath: target.suitePath,
+        },
+      ],
+      {
+        actionLabel: `原地复测单条用例：${target.title.slice(0, 40)}`,
+        triggeredBy,
+        triggerSource: 'rerun',
+        baseUrl: getRequestBaseUrl(req),
+      }
+    );
+    const queuePosition = runner.getQueuePosition(ws.id, run.id);
+    res.status(200).json({ run, queuePosition, inPlace: true });
+  } catch (err) {
+    res.status(409).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/runs/:runId/resume', async (req: AuthedRequest, res) => {
+  const oldRun = await runner.getLiveRun(paramStr(req.params.runId));
   if (!oldRun) {
     res.status(404).json({ error: '原运行记录不存在' });
     return;
@@ -650,7 +984,7 @@ app.post('/api/runs/:runId/resume', (req, res) => {
     res.status(409).json({ error: '该任务当前仍在执行或排队中，无需续跑。' });
     return;
   }
-  const ws = getWorkspace(oldRun.workspaceId);
+  const ws = await getWorkspace(oldRun.workspaceId);
   if (!ws) {
     res.status(404).json({ error: '所属工作区不存在' });
     return;
@@ -674,11 +1008,10 @@ app.post('/api/runs/:runId/resume', (req, res) => {
     return false;
   });
 
-  // Prefer business cases when any exist (Playwright automatically runs setup project dependencies)
   const bizUnfinished = unfinished.filter((c) => !isSetupCase(c));
   const selected = bizUnfinished.length > 0 ? bizUnfinished : unfinished;
 
-  const remainingTargets = selected.map((c) => ({
+  const remainingTargets: RunCaseTarget[] = selected.map((c) => ({
     id: c.id,
     caseKey: c.caseKey,
     projectName: c.projectName,
@@ -694,28 +1027,28 @@ app.post('/api/runs/:runId/resume', (req, res) => {
     return;
   }
 
+  const triggeredBy = req.authUser?.displayName || req.authUser?.username || 'admin';
   try {
-    const run = runner.startRun(ws, {
-      ...oldRun.options,
-      targets: remainingTargets,
-      label: includeFailed
-        ? `续跑剩余+失败 (${remainingTargets.length} 条)`
-        : `续跑剩余 (${remainingTargets.length} 条)`,
+    const run = await runner.resumeRun(ws, oldRun, remainingTargets, {
+      includeFailed,
+      triggeredBy,
+      triggerSource: 'resume',
+      baseUrl: getRequestBaseUrl(req),
     });
     const queuePosition = runner.getQueuePosition(ws.id, run.id);
-    res.status(201).json({ run, queuePosition, resumedCount: remainingTargets.length });
+    res.status(200).json({ run, queuePosition, resumedCount: remainingTargets.length });
   } catch (err) {
     res.status(409).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/runs/:runId/open-trace', (req, res) => {
-  const run = runner.getLiveRun(req.params.runId);
+app.post('/api/runs/:runId/open-trace', async (req, res) => {
+  const run = await runner.getLiveRun(req.params.runId);
   if (!run) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
   }
-  const ws = getWorkspace(run.workspaceId);
+  const ws = await getWorkspace(run.workspaceId);
   if (!ws) {
     res.status(404).json({ error: '工作区不存在' });
     return;
@@ -733,7 +1066,424 @@ app.post('/api/runs/:runId/open-trace', (req, res) => {
   }
 });
 
-// Serve run artifacts (screenshots, etc.)
+// ============================================================
+// Users Management (Admin Only)
+// ============================================================
+
+app.get('/api/users', async (req: AuthedRequest, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ users: await listUsers() });
+});
+
+app.post('/api/users', async (req: AuthedRequest, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { username, displayName, password, role } = req.body as {
+    username?: string;
+    displayName?: string;
+    password?: string;
+    role?: 'admin' | 'member';
+  };
+  try {
+    const user = await createUser({
+      username: username || '',
+      displayName: displayName || username || '',
+      password: password || '',
+      role: role === 'admin' ? 'admin' : 'member',
+    });
+    res.status(201).json({ user });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.patch('/api/users/:id', async (req: AuthedRequest, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const { displayName, role, disabled, resetPassword } = req.body as {
+    displayName?: string;
+    role?: 'admin' | 'member';
+    disabled?: boolean;
+    resetPassword?: string;
+  };
+  const targetUserId = paramStr(req.params.id);
+  if (targetUserId === admin.id && disabled) {
+    res.status(400).json({ error: '不能禁用当前正在使用的管理员账号' });
+    return;
+  }
+  try {
+    const user = await updateUser(targetUserId, { displayName, role, disabled, resetPassword });
+    if (!user) {
+      res.status(404).json({ error: '用户不存在' });
+      return;
+    }
+    res.json({ user });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.delete('/api/users/:id', async (req: AuthedRequest, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const targetUserId = paramStr(req.params.id);
+  if (targetUserId === admin.id) {
+    res.status(400).json({ error: '不能删除当前正在登录的账号' });
+    return;
+  }
+  const ok = await deleteUser(targetUserId);
+  res.json({ ok });
+});
+
+// ============================================================
+// Notification Webhooks CRUD & Test Ping
+// ============================================================
+
+app.get('/api/webhooks', async (_req, res) => {
+  res.json({ webhooks: await listWebhooks() });
+});
+
+app.post('/api/webhooks', async (req, res) => {
+  const { name, provider, url, secret, notifyOn, enabled } = req.body as Partial<NotificationWebhook>;
+  if (!name?.trim() || !url?.trim()) {
+    res.status(400).json({ error: '请填写通知渠道名称和 Webhook URL' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const wh = await createWebhook({
+    id: `wh-${crypto.randomBytes(4).toString('hex')}`,
+    name: name.trim(),
+    provider: provider || 'feishu',
+    url: url.trim(),
+    secret: (secret || '').trim(),
+    notifyOn: notifyOn === 'all' ? 'all' : 'failed',
+    enabled: enabled !== false,
+    createdAt: now,
+    updatedAt: now,
+  });
+  res.status(201).json({ webhook: wh });
+});
+
+app.put('/api/webhooks/:id', async (req, res) => {
+  const { name, provider, url, secret, notifyOn, enabled } = req.body as Partial<NotificationWebhook>;
+  const updated = await updateWebhook(req.params.id, {
+    ...(name !== undefined ? { name: name.trim() } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(url !== undefined ? { url: url.trim() } : {}),
+    ...(secret !== undefined ? { secret: secret.trim() } : {}),
+    ...(notifyOn !== undefined ? { notifyOn } : {}),
+    ...(enabled !== undefined ? { enabled: Boolean(enabled) } : {}),
+  });
+  if (!updated) {
+    res.status(404).json({ error: '通知渠道不存在' });
+    return;
+  }
+  res.json({ webhook: updated });
+});
+
+app.delete('/api/webhooks/:id', async (req, res) => {
+  const ok = await deleteWebhook(req.params.id);
+  res.json({ ok });
+});
+
+app.post('/api/webhooks/:id/test', async (req, res) => {
+  const wh = await getWebhook(req.params.id);
+  if (!wh) {
+    res.status(404).json({ error: '通知渠道不存在' });
+    return;
+  }
+  const result = await sendTestWebhookPing(wh);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || '发送失败', ...result });
+    return;
+  }
+  res.json(result);
+});
+
+// ============================================================
+// Scheduled Cron Jobs CRUD & Trigger Now
+// ============================================================
+
+app.get('/api/schedules', async (_req, res) => {
+  res.json({ jobs: await listScheduledJobs() });
+});
+
+app.post('/api/schedules', async (req, res) => {
+  const body = req.body as Partial<ScheduledJob>;
+  if (!body.workspaceId || !body.name?.trim() || !body.presetId || !body.cronExpr?.trim()) {
+    res.status(400).json({ error: '请填写任务名称、所属项目、测试套餐与 Cron 表达式' });
+    return;
+  }
+  const cronExpr = body.cronExpr.trim();
+  if (!validateCronExpr(cronExpr)) {
+    res.status(400).json({ error: 'Cron 表达式格式不正确（标准 5 段：分 时 日 月 周，如 30 8 * * 1-5）' });
+    return;
+  }
+  const now = new Date();
+  const job = await createScheduledJob({
+    id: `job-${crypto.randomBytes(4).toString('hex')}`,
+    workspaceId: body.workspaceId,
+    name: body.name.trim(),
+    cronExpr,
+    presetId: body.presetId,
+    envProfileId: body.envProfileId || undefined,
+    headed: Boolean(body.headed),
+    workers: body.workers && body.workers > 0 ? Number(body.workers) : undefined,
+    retries: body.retries !== undefined && body.retries >= 0 ? Number(body.retries) : undefined,
+    traceMode: body.traceMode || 'retain-on-failure',
+    enabled: body.enabled !== false,
+    webhookId: body.webhookId || undefined,
+    lastRunAt: null,
+    lastRunId: null,
+    lastStatus: null,
+    nextRunAt: computeNextRunAt(cronExpr, now),
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  });
+  res.status(201).json({ job });
+});
+
+app.put('/api/schedules/:id', async (req, res) => {
+  const body = req.body as Partial<ScheduledJob>;
+  if (body.cronExpr !== undefined && !validateCronExpr(body.cronExpr.trim())) {
+    res.status(400).json({ error: 'Cron 表达式格式不正确（标准 5 段：分 时 日 月 周）' });
+    return;
+  }
+  const nextRunAt =
+    body.cronExpr !== undefined ? computeNextRunAt(body.cronExpr.trim(), new Date()) : undefined;
+  const updated = await updateScheduledJob(req.params.id, {
+    ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+    ...(body.cronExpr !== undefined ? { cronExpr: body.cronExpr.trim(), nextRunAt } : {}),
+    ...(body.presetId !== undefined ? { presetId: body.presetId } : {}),
+    ...(body.envProfileId !== undefined ? { envProfileId: body.envProfileId || undefined } : {}),
+    ...(body.headed !== undefined ? { headed: Boolean(body.headed) } : {}),
+    ...(body.workers !== undefined ? { workers: body.workers ? Number(body.workers) : undefined } : {}),
+    ...(body.retries !== undefined ? { retries: body.retries >= 0 ? Number(body.retries) : undefined } : {}),
+    ...(body.traceMode !== undefined ? { traceMode: body.traceMode } : {}),
+    ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+    ...(body.webhookId !== undefined ? { webhookId: body.webhookId || undefined } : {}),
+  });
+  if (!updated) {
+    res.status(404).json({ error: '定时任务不存在' });
+    return;
+  }
+  res.json({ job: updated });
+});
+
+app.delete('/api/schedules/:id', async (req, res) => {
+  const ok = await deleteScheduledJob(req.params.id);
+  res.json({ ok });
+});
+
+app.post('/api/schedules/:id/trigger', async (req: AuthedRequest, res) => {
+  const job = await getScheduledJob(paramStr(req.params.id));
+  if (!job) {
+    res.status(404).json({ error: '定时任务不存在' });
+    return;
+  }
+  const triggeredBy = `${req.authUser?.displayName || req.authUser?.username || 'admin'} (手动触发定时)`;
+  try {
+    const result = await scheduler.triggerJobNow(job, triggeredBy);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================
+// Flaky Case Analytics, API Tokens & CI/CD Trigger
+// ============================================================
+
+app.get('/api/analytics/flaky', async (req, res) => {
+  try {
+    const workspaceId =
+      typeof req.query.workspaceId === 'string' && req.query.workspaceId.trim()
+        ? req.query.workspaceId.trim()
+        : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 40;
+    const recentRuns = await listRecentCompletedRunRecords(workspaceId, limit);
+    res.json(computeFlakyAnalytics(recentRuns));
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/tokens', async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const items = await listApiTokens(user.role === 'admin' ? undefined : user.id);
+  res.json({ tokens: items });
+});
+
+app.post('/api/tokens', async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const { name } = req.body as { name?: string };
+  try {
+    const created = await createApiToken(user.id, name || '');
+    res.status(201).json(created);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.delete('/api/tokens/:id', async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const tokenId = paramStr(req.params.id);
+  const ok = await deleteApiToken(tokenId, user.role === 'admin' ? undefined : user.id);
+  res.json({ ok });
+});
+
+app.post('/api/ci/trigger', async (req: AuthedRequest, res) => {
+  try {
+    const {
+      workspaceId,
+      presetId,
+      caseKeys,
+      envProfileId,
+      label,
+      workers,
+      retries,
+      traceMode,
+      headed,
+    } = req.body as {
+      workspaceId?: string;
+      presetId?: string;
+      caseKeys?: string[];
+      envProfileId?: string;
+      label?: string;
+      workers?: number;
+      retries?: number;
+      traceMode?: 'on' | 'retain-on-failure' | 'off';
+      headed?: boolean;
+    };
+
+    if (!workspaceId) {
+      res.status(400).json({ error: '缺少必填字段 workspaceId' });
+      return;
+    }
+    const ws = await getWorkspace(workspaceId);
+    if (!ws) {
+      res.status(404).json({ error: '所属项目不存在' });
+      return;
+    }
+    const scan = await getWorkspaceScan(ws.id);
+    if (!scan || scan.cases.length === 0) {
+      res.status(400).json({ error: '该项目尚未扫描用例，请先在平台中扫描一次' });
+      return;
+    }
+
+    let filterKeys: Set<string> | null = null;
+    let resolvedLabel = label?.trim();
+
+    if (presetId) {
+      const preset = await getPreset(presetId);
+      if (!preset || preset.workspaceId !== ws.id) {
+        res.status(404).json({ error: '指定的测试套餐不存在' });
+        return;
+      }
+      filterKeys = new Set(preset.caseKeys);
+      if (!resolvedLabel) resolvedLabel = `[CI] ${preset.name}`;
+    } else if (Array.isArray(caseKeys) && caseKeys.length > 0) {
+      filterKeys = new Set(caseKeys);
+      if (!resolvedLabel) resolvedLabel = `[CI] 指定回归 (${caseKeys.length} 条)`;
+    } else {
+      if (!resolvedLabel) resolvedLabel = '[CI] 全量回归';
+    }
+
+    const targets: RunCaseTarget[] = scan.cases
+      .filter((c) => {
+        if (c.kind === 'setup' || c.file.toLowerCase().includes('.setup.')) return false;
+        return filterKeys ? filterKeys.has(c.caseKey) : true;
+      })
+      .map((c) => ({
+        id: c.id,
+        caseKey: c.caseKey,
+        projectName: c.projectName,
+        file: c.file,
+        ...(c.sourceFile ? { sourceFile: c.sourceFile } : {}),
+        line: c.line,
+        title: c.title,
+        suitePath: c.suitePath,
+      }));
+
+    if (targets.length === 0) {
+      res.status(400).json({ error: '未匹配到任何可执行用例' });
+      return;
+    }
+
+    const envProfile = envProfileId ? await getEnvProfile(envProfileId) : null;
+    const baseUrl = getRequestBaseUrl(req);
+    const triggeredBy = `${req.authUser?.displayName || req.authUser?.username || 'CI'} (API)`;
+    const run = await runner.startRun(
+      ws,
+      {
+        headed: Boolean(headed),
+        slowMo: 0,
+        traceMode: traceMode || 'retain-on-failure',
+        workers: workers && workers > 0 ? Number(workers) : undefined,
+        retries: retries !== undefined && retries >= 0 ? Number(retries) : undefined,
+        envProfileId: envProfile?.id,
+        envProfileName: envProfile?.name,
+        targets,
+        label: resolvedLabel,
+      },
+      {
+        triggeredBy,
+        triggerSource: 'manual',
+        envProfile: envProfile || undefined,
+        baseUrl,
+      }
+    );
+
+    const queuePosition = runner.getQueuePosition(ws.id, run.id);
+    res.status(201).json({
+      runId: run.id,
+      status: run.status,
+      totalCases: targets.length,
+      queuePosition,
+      statusUrl: `${baseUrl}/api/runs/${encodeURIComponent(run.id)}`,
+      reportUrl: `${baseUrl}/tasks/${encodeURIComponent(run.id)}?tab=3`,
+    });
+  } catch (err) {
+    res.status(409).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================
+// System Storage Retention & Database Info
+// ============================================================
+
+app.get('/api/system/db', async (_req, res) => {
+  res.json({ db: await getDbInfo() });
+});
+
+app.get('/api/system/storage', async (_req, res) => {
+  res.json(await getDiskUsageSummary());
+});
+
+app.put('/api/system/retention', async (req: AuthedRequest, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { autoCleanEnabled, retentionDays, keepRecentRuns } = req.body as {
+    autoCleanEnabled?: boolean;
+    retentionDays?: number;
+    keepRecentRuns?: number;
+  };
+  const saved = await saveRetentionPolicy({
+    autoCleanEnabled: Boolean(autoCleanEnabled),
+    retentionDays: Number(retentionDays || 14),
+    keepRecentRuns: Number(keepRecentRuns || 20),
+  });
+  res.json({ policy: saved });
+});
+
+app.post('/api/system/retention/clean', async (req: AuthedRequest, res) => {
+  if (!requireAdmin(req, res)) return;
+  const result = await runRetentionCleanup();
+  res.json(result);
+});
+
+// ============================================================
+// Artifacts, Trace Viewer, API Audit & Report Exports
+// ============================================================
+
 app.get('/api/runs/:runId/artifacts/:fileName', (req, res) => {
   const safeRunId = path.basename(req.params.runId);
   const safeFile = path.basename(req.params.fileName);
@@ -745,20 +1495,18 @@ app.get('/api/runs/:runId/artifacts/:fileName', (req, res) => {
   res.sendFile(absPath, { dotfiles: 'allow' });
 });
 
-// Locate Playwright's built-in Trace Viewer bundle from any registered workspace (including Monorepo roots)
-function findPlaywrightTraceViewerDir(preferredWorkspaceRoot?: string): string | null {
+async function findPlaywrightTraceViewerDir(preferredWorkspaceRoot?: string): Promise<string | null> {
   if (preferredWorkspaceRoot) {
     const found = findPlaywrightTraceViewerInHierarchy(preferredWorkspaceRoot);
     if (found) return found;
   }
-  for (const ws of listWorkspaces()) {
+  for (const ws of await listWorkspaces()) {
     const found = findPlaywrightTraceViewerInHierarchy(ws.rootPath);
     if (found) return found;
   }
   return null;
 }
 
-// Serve virtual double-buffered zero-flash DOM snapshot host inside /pw-trace/ SW scope
 const STUDIO_SNAPSHOT_HOST_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -883,8 +1631,8 @@ app.get('/pw-trace/studio-host.html', (_req, res) => {
   res.send(STUDIO_SNAPSHOT_HOST_HTML);
 });
 
-app.get('/pw-trace/{*filePath}', (req, res) => {
-  const viewerDir = findPlaywrightTraceViewerDir();
+app.get('/pw-trace/{*filePath}', async (req, res) => {
+  const viewerDir = await findPlaywrightTraceViewerDir();
   if (!viewerDir) {
     res.status(404).send('Playwright Trace Viewer assets not found');
     return;
@@ -902,16 +1650,16 @@ app.get('/pw-trace/{*filePath}', (req, res) => {
   res.sendFile(absPath, { dotfiles: 'allow' });
 });
 
-// On-demand full chronological API request/response replay data from trace.zip
-app.get('/api/runs/:runId/api-calls', (req, res) => {
-  const run = runner.getLiveRun(req.params.runId) || getRunRecord(req.params.runId);
+app.get('/api/runs/:runId/api-calls', async (req, res) => {
+  const run = (await runner.getLiveRun(req.params.runId)) || (await getRunRecord(req.params.runId));
   if (!run) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
   }
-  const caseId = typeof req.query.caseId === 'string' && req.query.caseId.trim()
-    ? req.query.caseId.trim()
-    : undefined;
+  const caseId =
+    typeof req.query.caseId === 'string' && req.query.caseId.trim()
+      ? req.query.caseId.trim()
+      : undefined;
   const includeSetup = req.query.includeSetup === '1' || req.query.includeSetup === 'true';
   try {
     res.json(extractRunApiCalls(run, { caseId, includeSetup }));
@@ -920,15 +1668,14 @@ app.get('/api/runs/:runId/api-calls', (req, res) => {
   }
 });
 
-// On-demand screencast timeline frames + DOM snapshots from trace.zip
-app.get('/api/runs/:runId/trace-frames/:caseId', (req, res) => {
-  const run = runner.getLiveRun(req.params.runId) || getRunRecord(req.params.runId);
+app.get('/api/runs/:runId/trace-frames/:caseId', async (req, res) => {
+  const run = (await runner.getLiveRun(req.params.runId)) || (await getRunRecord(req.params.runId));
   if (!run) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
   }
-  const ws = getWorkspace(run.workspaceId);
-  const hasDomViewer = Boolean(findPlaywrightTraceViewerDir(ws?.rootPath));
+  const ws = await getWorkspace(run.workspaceId);
+  const hasDomViewer = Boolean(await findPlaywrightTraceViewerDir(ws?.rootPath));
   const targetCase = run.cases.find(
     (c) => c.id === req.params.caseId || c.caseKey === req.params.caseId
   );
@@ -952,8 +1699,8 @@ app.get('/api/runs/:runId/trace-frames/:caseId', (req, res) => {
   }
 });
 
-app.get('/api/runs/:runId/trace-zip/:caseId', (req, res) => {
-  const run = runner.getLiveRun(req.params.runId) || getRunRecord(req.params.runId);
+app.get('/api/runs/:runId/trace-zip/:caseId', async (req, res) => {
+  const run = (await runner.getLiveRun(req.params.runId)) || (await getRunRecord(req.params.runId));
   if (!run) {
     res.status(404).end();
     return;
@@ -970,8 +1717,8 @@ app.get('/api/runs/:runId/trace-zip/:caseId', (req, res) => {
   res.sendFile(targetCase.tracePath, { dotfiles: 'allow' });
 });
 
-app.get('/api/runs/:runId/trace-frame/:caseId/:sha1', (req, res) => {
-  const run = runner.getLiveRun(req.params.runId) || getRunRecord(req.params.runId);
+app.get('/api/runs/:runId/trace-frame/:caseId/:sha1', async (req, res) => {
+  const run = (await runner.getLiveRun(req.params.runId)) || (await getRunRecord(req.params.runId));
   if (!run) {
     res.status(404).end();
     return;
@@ -999,16 +1746,15 @@ app.get('/api/runs/:runId/trace-frame/:caseId/:sha1', (req, res) => {
   }
 });
 
-// Export single-file Chinese HTML / Markdown reports
 app.get('/api/runs/:runId/export/html', async (req, res) => {
-  const rawRun = getRunRecord(req.params.runId) || runner.getLiveRun(req.params.runId);
+  const rawRun = (await getRunRecord(req.params.runId)) || (await runner.getLiveRun(req.params.runId));
   if (!rawRun) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
   }
-  const ws = getWorkspace(rawRun.workspaceId);
+  const ws = await getWorkspace(rawRun.workspaceId);
   const run = ws ? enrichRunWithBusinessDocs(rawRun, ws.rootPath) : rawRun;
-  const localBaseUrl = `http://127.0.0.1:${PORT}`;
+  const localBaseUrl = getRequestBaseUrl(req);
   const html = await exportRunAsHtml(run, {
     workspaceRoot: ws?.rootPath,
     localBaseUrl,
@@ -1019,13 +1765,13 @@ app.get('/api/runs/:runId/export/html', async (req, res) => {
   res.send(html);
 });
 
-app.get('/api/runs/:runId/export/markdown', (req, res) => {
-  const rawRun = getRunRecord(req.params.runId) || runner.getLiveRun(req.params.runId);
+app.get('/api/runs/:runId/export/markdown', async (req, res) => {
+  const rawRun = (await getRunRecord(req.params.runId)) || (await runner.getLiveRun(req.params.runId));
   if (!rawRun) {
     res.status(404).json({ error: '运行记录不存在' });
     return;
   }
-  const ws = getWorkspace(rawRun.workspaceId);
+  const ws = await getWorkspace(rawRun.workspaceId);
   const run = ws ? enrichRunWithBusinessDocs(rawRun, ws.rootPath) : rawRun;
   const md = exportRunAsMarkdown(run);
   const fileName = `test-report-${run.id}.md`;
@@ -1034,7 +1780,7 @@ app.get('/api/runs/:runId/export/markdown', (req, res) => {
   res.send(md);
 });
 
-// Serve built frontend static assets
+// Serve built frontend static assets (SPA fallback for History API routing!)
 const webDistDir = path.join(STUDIO_ROOT, 'web', 'dist');
 if (fs.existsSync(webDistDir)) {
   app.use(express.static(webDistDir));
@@ -1056,14 +1802,53 @@ function getLanIps(): string[] {
   return ips;
 }
 
-server.listen(PORT, HOST, () => {
-  console.log('==================================================');
-  console.log(`  AI Test Studio 已启动`);
-  console.log(`  本机访问: http://127.0.0.1:${PORT}`);
-  if (HOST === '0.0.0.0') {
-    for (const ip of getLanIps()) {
-      console.log(`  局域网访问: http://${ip}:${PORT}`);
-    }
+async function bootstrap(): Promise<void> {
+  try {
+    await initDatabase();
+  } catch (err) {
+    console.error('==================================================');
+    console.error('  ❌ MySQL 数据库连接失败，AI Test Studio 无法启动');
+    console.error(`  错误详情: ${(err as Error).message}`);
+    console.error('  请在项目根目录创建 .env（可参考 .env.example），配置：');
+    console.error('    MYSQL_HOST=127.0.0.1');
+    console.error('    MYSQL_PORT=3306');
+    console.error('    MYSQL_USER=root');
+    console.error('    MYSQL_PASSWORD=你的密码');
+    console.error('    MYSQL_DATABASE=ai_test_studio');
+    console.error('==================================================');
+    process.exit(1);
   }
-  console.log('==================================================');
-});
+
+  scheduler.start();
+  const retentionTimer = startAutoRetentionScheduler();
+
+  const shutdown = (signal: string) => {
+    console.log(`\n[Studio] 收到 ${signal} 信号，正在优雅关闭服务与 MySQL 连接池...`);
+    scheduler.stop();
+    clearInterval(retentionTimer);
+    server.close(() => {
+      void closeDatabase()
+        .catch(() => {})
+        .finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+
+  const dbInfo = await getDbInfo();
+  server.listen(PORT, HOST, () => {
+    console.log('==================================================');
+    console.log('  AI Test Studio 已启动');
+    console.log(`  数据库: MySQL (${dbInfo.host}:${dbInfo.port}/${dbInfo.database})`);
+    console.log(`  本机访问: http://127.0.0.1:${PORT}`);
+    if (HOST === '0.0.0.0') {
+      for (const ip of getLanIps()) {
+        console.log(`  局域网访问: http://${ip}:${PORT}`);
+      }
+    }
+    console.log('==================================================');
+  });
+}
+
+void bootstrap();

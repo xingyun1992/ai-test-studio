@@ -19,6 +19,13 @@ set /p "CHOICE=请选择启动模式 (1/2，直接回车选 1): "
 where node >nul 2>nul
 if errorlevel 1 goto :NO_NODE
 
+if not exist ".env" (
+  if exist ".env.example" (
+    echo [提示] 尚未检测到 .env，请确认已复制 .env.example 为 .env 并填写 MySQL 连接信息。
+    echo.
+  )
+)
+
 if not exist "node_modules" goto :INSTALL_DEPS
 goto :CHECK_BUILD
 

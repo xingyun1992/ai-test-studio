@@ -12,6 +12,8 @@ import {
   Crosshair,
   SlidersHorizontal,
   AlertCircle,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 import type { CaseStatus, RunCaseResult, TestRunRecord } from '@shared/types';
 import { formatDuration } from '../api';
@@ -120,6 +122,23 @@ export const RunCaseSidebar: React.FC<Props> = ({
       null,
     [run.cases]
   );
+
+  const failedCases = useMemo(
+    () => visibleScopeCases.filter((c) => c.status === 'failed' || c.status === 'timedOut'),
+    [visibleScopeCases]
+  );
+
+  const jumpRelativeFailure = (delta: -1 | 1) => {
+    if (failedCases.length === 0) return;
+    const curIdx = failedCases.findIndex((c) => c.caseKey === selectedCaseKey);
+    const nextIdx =
+      curIdx === -1
+        ? delta > 0
+          ? 0
+          : failedCases.length - 1
+        : (curIdx + delta + failedCases.length) % failedCases.length;
+    onSelectCase(failedCases[nextIdx].caseKey);
+  };
 
   const remainingCount = useMemo(() => {
     if (isRunning || isQueued) return 0;
@@ -249,6 +268,33 @@ export const RunCaseSidebar: React.FC<Props> = ({
             )}
           </div>
         </div>
+
+        {/* Quick Jump to Next/Prev Failed Case */}
+        {failedCases.length > 0 && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-950/20 px-2.5 py-1.5 text-[11px]">
+            <span className="font-medium text-rose-300">
+              失败定位 ({failedCases.length} 条)
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => jumpRelativeFailure(-1)}
+                className="inline-flex items-center rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-rose-200 hover:bg-rose-500/25"
+                title="跳转到上一条失败用例"
+              >
+                <ChevronUp className="h-3 w-3" /> 上一个
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpRelativeFailure(1)}
+                className="inline-flex items-center rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-rose-200 hover:bg-rose-500/25"
+                title="跳转到下一条失败用例"
+              >
+                下一个 <ChevronDown className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Quick Jump to Currently Running Case */}
         {runningCase && selectedCaseKey !== runningCase.caseKey && (

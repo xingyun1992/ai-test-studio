@@ -1,16 +1,25 @@
 import type {
+  ApiTokenItem,
   AuthStatusResponse,
   AuthUser,
+  DiskUsageSummary,
   EnvFileContentResponse,
+  FlakyAnalyticsResponse,
   FsEntry,
+  NotificationWebhook,
+  RetentionPolicy,
   RunApiCallsResponse,
+  RunDiffResponse,
   RunListItem,
   RunOptions,
+  ScheduledJob,
+  SystemDbInfo,
   TaskQueueItem,
   TestPreset,
   TestRunRecord,
   TraceFramesResponse,
   Workspace,
+  WorkspaceEnvProfile,
   WorkspaceEnvVar,
   WorkspaceOverview,
   WorkspaceScanResult,
@@ -79,9 +88,12 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getWorkspaceEnv: (id: string) =>
-    request<{ envFile: string; envVars: WorkspaceEnvVar[]; envFiles: string[] }>(
-      `/api/workspaces/${encodeURIComponent(id)}/env`
-    ),
+    request<{
+      envFile: string;
+      envVars: WorkspaceEnvVar[];
+      envFiles: string[];
+      envProfiles: WorkspaceEnvProfile[];
+    }>(`/api/workspaces/${encodeURIComponent(id)}/env`),
   saveWorkspaceEnv: (id: string, body: { envFile: string; envVars: WorkspaceEnvVar[] }) =>
     request<{ workspace: Workspace; envFiles: string[] }>(
       `/api/workspaces/${encodeURIComponent(id)}/env`,
@@ -89,6 +101,48 @@ export const api = {
         method: 'PUT',
         body: JSON.stringify(body),
       }
+    ),
+  listEnvProfiles: (workspaceId: string) =>
+    request<{ profiles: WorkspaceEnvProfile[] }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/env-profiles`
+    ),
+  createEnvProfile: (
+    workspaceId: string,
+    body: {
+      name: string;
+      description?: string;
+      envFile?: string;
+      envVars?: WorkspaceEnvVar[];
+      isDefault?: boolean;
+    }
+  ) =>
+    request<{ profile: WorkspaceEnvProfile }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/env-profiles`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  updateEnvProfile: (
+    workspaceId: string,
+    profileId: string,
+    body: {
+      name?: string;
+      description?: string;
+      envFile?: string;
+      envVars?: WorkspaceEnvVar[];
+      isDefault?: boolean;
+    }
+  ) =>
+    request<{ profile: WorkspaceEnvProfile }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/env-profiles/${encodeURIComponent(
+        profileId
+      )}`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    ),
+  deleteEnvProfile: (workspaceId: string, profileId: string) =>
+    request<{ ok: boolean }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/env-profiles/${encodeURIComponent(
+        profileId
+      )}`,
+      { method: 'DELETE' }
     ),
   readWorkspaceEnvFile: (id: string, fileName: string) =>
     request<{ fileName: string; vars: WorkspaceEnvVar[] }>(
@@ -187,11 +241,20 @@ export const api = {
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, {
       method: 'POST',
     }),
-  rerunFailed: (runId: string) =>
-    request<{ run: TestRunRecord; queuePosition?: number | null }>(
+  rerunFailed: (runId: string, inPlace = true) =>
+    request<{ run: TestRunRecord; queuePosition?: number | null; inPlace?: boolean }>(
       `/api/runs/${encodeURIComponent(runId)}/rerun-failed`,
       {
         method: 'POST',
+        body: JSON.stringify({ inPlace }),
+      }
+    ),
+  retestCaseInPlace: (runId: string, caseKey: string) =>
+    request<{ run: TestRunRecord; queuePosition?: number | null; inPlace?: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/retest-case`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ caseKey }),
       }
     ),
   resumeRun: (runId: string, includeFailed = false) =>
@@ -202,6 +265,121 @@ export const api = {
         body: JSON.stringify({ includeFailed }),
       }
     ),
+  compareRuns: (baseId: string, compareId: string) =>
+    request<RunDiffResponse>(
+      `/api/runs/compare?base=${encodeURIComponent(baseId)}&compare=${encodeURIComponent(compareId)}`
+    ),
+  // Users management
+  listUsers: () => request<{ users: AuthUser[] }>('/api/users'),
+  createUser: (body: {
+    username: string;
+    displayName: string;
+    password: string;
+    role: 'admin' | 'member';
+  }) =>
+    request<{ user: AuthUser }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateUser: (
+    userId: string,
+    body: {
+      displayName?: string;
+      role?: 'admin' | 'member';
+      disabled?: boolean;
+      resetPassword?: string;
+    }
+  ) =>
+    request<{ user: AuthUser }>(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteUser: (userId: string) =>
+    request<{ ok: boolean }>(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    }),
+  // Webhooks
+  listWebhooks: () => request<{ webhooks: NotificationWebhook[] }>('/api/webhooks'),
+  createWebhook: (body: {
+    name: string;
+    provider: NotificationWebhook['provider'];
+    url: string;
+    secret?: string;
+    notifyOn: 'all' | 'failed';
+    enabled?: boolean;
+  }) =>
+    request<{ webhook: NotificationWebhook }>('/api/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateWebhook: (id: string, body: Partial<NotificationWebhook>) =>
+    request<{ webhook: NotificationWebhook }>(`/api/webhooks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteWebhook: (id: string) =>
+    request<{ ok: boolean }>(`/api/webhooks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testWebhook: (id: string) =>
+    request<{ ok: boolean; status?: number }>(`/api/webhooks/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+  // Scheduled Jobs
+  listSchedules: () => request<{ jobs: ScheduledJob[] }>('/api/schedules'),
+  createSchedule: (body: Partial<ScheduledJob>) =>
+    request<{ job: ScheduledJob }>('/api/schedules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateSchedule: (id: string, body: Partial<ScheduledJob>) =>
+    request<{ job: ScheduledJob }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteSchedule: (id: string) =>
+    request<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  triggerSchedule: (id: string) =>
+    request<{ runId: string }>(`/api/schedules/${encodeURIComponent(id)}/trigger`, {
+      method: 'POST',
+    }),
+  // System Storage & DB Info
+  getSystemDb: () => request<{ db: SystemDbInfo }>('/api/system/db'),
+  getStorageSummary: () => request<DiskUsageSummary>('/api/system/storage'),
+  saveRetentionPolicy: (body: {
+    autoCleanEnabled: boolean;
+    retentionDays: number;
+    keepRecentRuns: number;
+  }) =>
+    request<{ policy: RetentionPolicy }>('/api/system/retention', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  runRetentionCleanup: () =>
+    request<{ cleanedRuns: number; freedBytes: number; policy: RetentionPolicy }>(
+      '/api/system/retention/clean',
+      { method: 'POST' }
+    ),
+  // Flaky & Failure Analytics
+  getFlakyAnalytics: (workspaceId?: string, limit = 40) => {
+    const qs = new URLSearchParams();
+    if (workspaceId) qs.set('workspaceId', workspaceId);
+    qs.set('limit', String(limit));
+    return request<FlakyAnalyticsResponse>(`/api/analytics/flaky?${qs.toString()}`);
+  },
+  // CI/CD API Tokens
+  listApiTokens: () => request<{ tokens: ApiTokenItem[] }>('/api/tokens'),
+  createApiToken: (name: string) =>
+    request<{ item: ApiTokenItem; plainToken: string }>('/api/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteApiToken: (tokenId: string) =>
+    request<{ ok: boolean }>(`/api/tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
+    }),
   openTrace: (runId: string, tracePath: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/open-trace`, {
       method: 'POST',
@@ -266,4 +444,16 @@ export function formatDuration(ms: number): string {
     .toString()
     .padStart(2, '0');
   return `${min}m${rem}s`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let v = bytes;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx += 1;
+  }
+  return `${v >= 100 || idx === 0 ? Math.round(v) : v.toFixed(1)} ${units[idx]}`;
 }

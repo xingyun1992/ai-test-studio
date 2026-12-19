@@ -2,11 +2,12 @@
 
 # AI Test Studio
 
-**本地多项目 Playwright 可视化自动化测试工作台**
+**多项目 Playwright 自动化测试管理平台（MySQL + 实时监控 + 定时巡检 + 验收报告）**
 
-零侵入接入电脑中任意 Playwright 仓库 · 实时中文步骤流 · 官方同款 1440×900 高清矢量 DOM 回放 · 灰盒接口审计 · 一键导出离线高清验收报告
+账号权限登录 · 左菜单右工作台 · 在线读写 `.env` 与多环境方案 · 勾选范围实时追踪 · 原地断点续跑与失败复测 · 定时 Cron 巡检与群通知 · 报告对比与不稳定用例分析
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![MySQL](https://img.shields.io/badge/MySQL-8.0%2B-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
 [![Playwright](https://img.shields.io/badge/Playwright-Compatible-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -63,7 +64,14 @@ Playwright 原生能力非常强，但在真实团队协作中仍有几个痛点
 | **灰盒质量门禁与接口性能审计** | 自动统计页面 Console 报错与后端 JSON/API 请求耗时，高亮 `>500ms` 慢接口与 `HTTP >= 400` 异常请求，输出关键业务写接口链路。 |
 | **一键导出离线高清报告** | 导出单文件离线中文 HTML（内嵌无头 Chromium 渲染的 1440×900 高清关键节点截图，双击即看、支持打印/转 PDF）或 Markdown 报告。 |
 | **测试套餐 & 失败重跑** | 支持将高频回归用例保存为「测试套餐」一键勾选/执行，支持仅重跑上次失败用例。 |
-| **本机 & 局域网协作模式** | 默认仅监听 `127.0.0.1:9527` 保障安全；可一键切换局域网模式（`0.0.0.0`），测试或产品同事直接通过局域网 IP 访问查看进度与下载报告。 |
+| **账号登录与团队协作** | 内置账号密码登录、登录防爆破限流、成员管理（管理员/普通成员）与触发人留痕；支持本机与局域网模式（`0.0.0.0`），并支持 URL 路由直达与分享任务/报告链接。 |
+| **MySQL 持久化 & 一键迁移** | 使用 `mysql2` 连接池与 MySQL 自动建库建表，大批量执行期间自动节流写入；提供 `npm run migrate:mysql` 从旧版 SQLite (`data/studio.db`) 一键无损迁移历史数据。 |
+| **在线 `.env` 编辑 & 多环境方案** | 在项目页直接扫描、读取并在线修改保存本地 `.env*` 文件，同时支持多套环境方案（测试/预发/多租户）与覆盖变量，发起测试或定时巡检时一键下拉切换。 |
+| **勾选范围实时监控 & 原地续跑/复测** | 左侧仅展示当前任务勾选的用例及「进行中 / 成功 / 失败 / 等待」状态，支持自动跟随与上下失败快速定位；断点续跑、重跑失败与单条复测均原地回写原任务，完整保留已通过用例的结果与报告。 |
+| **定时巡检 & 飞书/钉钉/企微通知** | 内置 5 段 Cron 定时调度引擎，结合测试套餐自动巡检，结果自动推送飞书（含加签）、钉钉（含加签）、企业微信或自定义 Webhook。 |
+| **报告横向对比 & 不稳定用例榜** | 支持任意两份历史报告 Diff（标出新增回归失败、已修复、耗时显著变慢），并提供「不稳定用例 / 失败热榜」自动识别高频抖动（Flaky）用例。 |
+| **CI/CD API 令牌触发** | 支持在「系统管理」签发 `ats_...` API 令牌，通过 `POST /api/ci/trigger` 轻松接入 Jenkins / GitLab CI / GitHub Actions。 |
+| **磁盘大文件自动治理** | 实时统计 Trace/截图磁盘占用 Top 10，支持配置保留天数与每项目最少保留次数自动清理大附件，同时完整保留 MySQL 报告与趋势数据。 |
 
 ---
 
@@ -71,8 +79,24 @@ Playwright 原生能力非常强，但在真实团队协作中仍有几个痛点
 
 ### 环境要求
 
-- **Node.js >= 22.5**（内置 `node:sqlite`，无需额外编译 C++ 原生模块）
+- **Node.js >= 22.5**
+- **MySQL 8.0+**（本机或局域网/远程 MySQL 服务，启动时会自动建库建表）
 - 待测项目文件夹已安装 `@playwright/test`（或位于已安装 Playwright 的 Monorepo 下）
+
+### 配置 MySQL（首次启动前）
+
+复制根目录的 [`.env.example`](./.env.example) 为 `.env`，填写你的 MySQL 连接信息：
+
+```env
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=root
+MYSQL_PASSWORD=your_password
+MYSQL_DATABASE=ai_test_studio
+```
+
+> 默认管理员账号：`admin` / `admin123`（可在登录后左下角修改密码，或通过 `.env` 的 `STUDIO_ADMIN_USER` / `STUDIO_ADMIN_PASSWORD` 指定）。
+> 如之前使用过旧版 SQLite（`data/studio.db`），配置好 `.env` 后执行 `npm run migrate:mysql` 即可一键无损迁移全部项目、套餐与历史记录。
 
 ### 方式一：Windows 一键启动（推荐）
 

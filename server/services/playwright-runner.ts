@@ -6,14 +6,18 @@ import type {
   CaseAttachment,
   CaseScreenshot,
   RunCaseResult,
+  RunCaseTarget,
   RunOptions,
   StepRecord,
   TaskQueueItem,
   TestRunRecord,
+  TriggerSource,
   Workspace,
+  WorkspaceEnvProfile,
   WsServerMessage,
 } from '../../shared/types.js';
 import {
+  getEnvProfile,
   getPreviousCompletedRun,
   getRunRecord,
   getWorkspaceScan,
@@ -21,15 +25,26 @@ import {
   RUNS_DIR,
   saveRunRecord,
   STUDIO_ROOT,
+  updateScheduledJob,
 } from '../db.js';
 import { buildRunSummary } from './conclusion-builder.js';
 import { buildWorkspaceRuntimeEnv } from './env-loader.js';
+import { notifyRunCompleted } from './notifier.js';
 import { resolvePlaywrightCli } from './playwright-scanner.js';
 import { buildFriendlyError, stripAnsi, translateStepTitle } from './step-translator.js';
 import { extractRepresentativeScreencastFrames } from './trace-frames.js';
 import { extractCaseBusinessDoc } from './case-doc-extractor.js';
 
 type Broadcaster = (msg: WsServerMessage) => void;
+
+export interface StartRunMeta {
+  triggeredBy?: string;
+  triggerSource?: TriggerSource;
+  envProfile?: WorkspaceEnvProfile;
+  explicitWebhookId?: string;
+  scheduledJobId?: string;
+  baseUrl?: string;
+}
 
 interface ActiveRunState {
   run: TestRunRecord;
@@ -42,12 +57,23 @@ interface ActiveRunState {
   previousRun: TestRunRecord | null;
   stoppedByUser: boolean;
   artifactCounter: number;
+  baseDurationMs: number;
+  segmentStartedAt: number;
+  launchTargetKeys: Set<string>;
+  explicitWebhookId?: string;
+  scheduledJobId?: string;
+  baseUrl?: string;
+  saveChain: Promise<void>;
+  lastDbSavedAt: number;
 }
 
 interface QueuedRunItem {
   run: TestRunRecord;
   workspace: Workspace;
   options: RunOptions;
+  isResume?: boolean;
+  baseDurationMs?: number;
+  meta?: StartRunMeta;
 }
 
 const REPORTER_PATH = path.join(STUDIO_ROOT, 'reporter', 'studio-reporter.cjs');
@@ -102,11 +128,11 @@ export class PlaywrightRunnerService {
     return this.activeRuns.get(runId)?.run ?? null;
   }
 
-  getLiveRun(runId: string): TestRunRecord | null {
+  async getLiveRun(runId: string): Promise<TestRunRecord | null> {
     return (
       this.activeRuns.get(runId)?.run ??
       this.queuedRuns.get(runId)?.run ??
-      getRunRecord(runId)
+      (await getRunRecord(runId))
     );
   }
 
@@ -144,10 +170,12 @@ export class PlaywrightRunnerService {
               c.status === 'skipped'
           ).length
         : Math.max(0, total - completed);
-    const durationMs =
-      run.status === 'running'
-        ? Math.max(0, Date.now() - new Date(run.startedAt).getTime())
-        : run.durationMs || 0;
+    const activeState = this.activeRuns.get(run.id);
+    const durationMs = activeState
+      ? activeState.baseDurationMs + Math.max(0, Date.now() - activeState.segmentStartedAt)
+      : run.status === 'running'
+      ? Math.max(run.durationMs || 0, Date.now() - new Date(run.startedAt).getTime())
+      : run.durationMs || 0;
 
     return {
       id: run.id,
@@ -156,6 +184,9 @@ export class PlaywrightRunnerService {
       configFile: run.configFile,
       status: run.status,
       label: run.options.label,
+      envProfileName: run.envProfileName ?? run.options.envProfileName,
+      triggeredBy: run.triggeredBy,
+      triggerSource: run.triggerSource,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
       durationMs,
@@ -174,7 +205,7 @@ export class PlaywrightRunnerService {
     };
   }
 
-  listTasks(recentFinishedLimit = 12): TaskQueueItem[] {
+  async listTasks(recentFinishedLimit = 12): Promise<TaskQueueItem[]> {
     const items: TaskQueueItem[] = [];
     const seen = new Set<string>();
 
@@ -197,9 +228,9 @@ export class PlaywrightRunnerService {
       });
     }
 
-    // 3. Recent completed tasks from SQLite
+    // 3. Recent completed tasks from MySQL
     if (recentFinishedLimit > 0) {
-      const recent = listRuns(undefined, recentFinishedLimit + seen.size + 4);
+      const recent = await listRuns(undefined, recentFinishedLimit + seen.size + 4);
       let addedRecent = 0;
       for (const r of recent) {
         if (seen.has(r.id)) continue;
@@ -218,6 +249,9 @@ export class PlaywrightRunnerService {
           configFile: r.configFile,
           status: r.status,
           label: r.label,
+          envProfileName: r.envProfileName,
+          triggeredBy: r.triggeredBy,
+          triggerSource: r.triggerSource,
           startedAt: r.startedAt,
           finishedAt: r.finishedAt,
           durationMs: r.durationMs,
@@ -239,27 +273,27 @@ export class PlaywrightRunnerService {
     return items;
   }
 
-  private broadcastTasks(triggerRunId: string, workspaceId: string): void {
-    this.broadcast({
-      type: 'tasks:update',
-      runId: triggerRunId,
-      workspaceId,
-      payload: { tasks: this.listTasks() },
-    });
+  private async broadcastTasks(triggerRunId: string, workspaceId: string): Promise<void> {
+    try {
+      const tasks = await this.listTasks();
+      this.broadcast({
+        type: 'tasks:update',
+        runId: triggerRunId,
+        workspaceId,
+        payload: { tasks },
+      });
+    } catch {
+      // ignore broadcast errors
+    }
   }
 
-  startRun(workspace: Workspace, options: RunOptions): TestRunRecord {
-    const runId = `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const previousRun = getPreviousCompletedRun(workspace.id, runId);
-    const startedAt = new Date().toISOString();
-
-    const cachedScan = getWorkspaceScan(workspace.id);
+  private async normalizeTargets(workspace: Workspace, targets: RunCaseTarget[]): Promise<RunCaseTarget[]> {
+    const cachedScan = await getWorkspaceScan(workspace.id);
     const scanTestDirs = (cachedScan?.projects || [])
       .map((p) => (p.testDir ? path.resolve(workspace.rootPath, p.testDir) : ''))
       .filter(Boolean);
 
-    // Normalize targets (also repairs legacy targets whose file pointed to a helper instead of the .spec entry)
-    const normalizedTargets = options.targets.map((t) => {
+    return targets.map((t) => {
       let file = normalizePosix(t.file);
       let sourceFile = t.sourceFile ? normalizePosix(t.sourceFile) : undefined;
       let suitePath = t.suitePath || [];
@@ -284,8 +318,47 @@ export class PlaywrightRunnerService {
         caseKey,
       };
     });
+  }
 
-    const normalizedOptions: RunOptions = { ...options, targets: normalizedTargets };
+  private getNextArtifactCounter(artifactsDir: string): number {
+    try {
+      if (!fs.existsSync(artifactsDir)) return 0;
+      const files = fs.readdirSync(artifactsDir);
+      let maxNum = files.length;
+      for (const f of files) {
+        const m = /^(\d+)-/.exec(f);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isFinite(n) && n > maxNum) maxNum = n;
+        }
+      }
+      return maxNum;
+    } catch {
+      return 0;
+    }
+  }
+
+  async startRun(
+    workspace: Workspace,
+    options: RunOptions,
+    meta?: StartRunMeta
+  ): Promise<TestRunRecord> {
+    const runId = `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const previousRun = await getPreviousCompletedRun(workspace.id, runId);
+    const startedAt = new Date().toISOString();
+
+    const envProfile =
+      meta?.envProfile ||
+      (options.envProfileId ? await getEnvProfile(options.envProfileId) : null) ||
+      undefined;
+
+    const normalizedTargets = await this.normalizeTargets(workspace, options.targets);
+    const normalizedOptions: RunOptions = {
+      ...options,
+      envProfileId: envProfile?.id ?? options.envProfileId,
+      envProfileName: envProfile?.name ?? options.envProfileName,
+      targets: normalizedTargets,
+    };
 
     const initialCases: RunCaseResult[] = normalizedTargets.map((t) => ({
       id: t.id,
@@ -317,6 +390,10 @@ export class PlaywrightRunnerService {
       startedAt,
       finishedAt: null,
       durationMs: 0,
+      envProfileId: envProfile?.id ?? options.envProfileId,
+      envProfileName: envProfile?.name ?? options.envProfileName,
+      triggeredBy: meta?.triggeredBy,
+      triggerSource: meta?.triggerSource || 'manual',
       options: normalizedOptions,
       cases: initialCases,
       summary: buildRunSummary(workspace.name, initialCases, 0, previousRun, startedAt),
@@ -325,9 +402,18 @@ export class PlaywrightRunnerService {
         : [],
     };
 
+    const effectiveMeta: StartRunMeta = { ...meta, envProfile };
+
     if (isBusy) {
-      saveRunRecord(run);
-      this.queuedRuns.set(runId, { run, workspace, options: normalizedOptions });
+      await saveRunRecord(run);
+      this.queuedRuns.set(runId, {
+        run,
+        workspace,
+        options: normalizedOptions,
+        isResume: false,
+        baseDurationMs: 0,
+        meta: effectiveMeta,
+      });
       const q = this.workspaceQueues.get(workspace.id) || [];
       q.push(runId);
       this.workspaceQueues.set(workspace.id, q);
@@ -338,39 +424,229 @@ export class PlaywrightRunnerService {
         workspaceId: workspace.id,
         payload: run,
       });
-      this.broadcastTasks(runId, workspace.id);
+      void this.broadcastTasks(runId, workspace.id);
       return run;
     }
 
-    return this.launchRun(workspace, run, normalizedOptions);
+    return this.launchRun(workspace, run, normalizedOptions, {
+      isResume: false,
+      baseDurationMs: 0,
+      meta: effectiveMeta,
+    });
   }
 
-  private launchRun(workspace: Workspace, run: TestRunRecord, options: RunOptions): TestRunRecord {
+  /**
+   * Resume an interrupted/stopped/errored run OR rerun failed/single cases IN-PLACE on the same TestRunRecord:
+   * preserves all previously completed case results (steps, screenshots, trace, status)
+   * while resetting and executing only the specified target cases.
+   */
+  async resumeRun(
+    workspace: Workspace,
+    oldRun: TestRunRecord,
+    remainingTargets: RunCaseTarget[],
+    opts?: {
+      includeFailed?: boolean;
+      actionLabel?: string;
+      triggeredBy?: string;
+      triggerSource?: TriggerSource;
+      baseUrl?: string;
+    }
+  ): Promise<TestRunRecord> {
+    if (this.activeRuns.has(oldRun.id) || this.queuedRuns.has(oldRun.id)) {
+      throw new Error('该任务当前仍在执行或排队中，请等待完成或先停止。');
+    }
+
+    const normalizedRemaining = await this.normalizeTargets(workspace, remainingTargets);
+    if (normalizedRemaining.length === 0) {
+      throw new Error('没有需要继续执行的用例。');
+    }
+
+    const remainingKeySet = new Set(normalizedRemaining.map((t) => t.caseKey));
+    const remainingIdSet = new Set(normalizedRemaining.map((t) => t.id));
+    const normProject = (p?: string) => {
+      const trimmed = (p || '').trim();
+      return trimmed === 'default' ? '' : trimmed;
+    };
+
+    const run: TestRunRecord = JSON.parse(JSON.stringify(oldRun)) as TestRunRecord;
+
+    let preservedCompleted = 0;
+    for (const c of run.cases) {
+      const matchedTarget =
+        remainingKeySet.has(c.caseKey) ||
+        remainingIdSet.has(c.id) ||
+        normalizedRemaining.some(
+          (t) =>
+            normalizePosix(t.file) === normalizePosix(c.file) &&
+            t.title === c.title &&
+            normProject(t.projectName) === normProject(c.projectName)
+        );
+
+      if (matchedTarget) {
+        c.status = 'pending';
+        c.durationMs = 0;
+        c.startedAt = undefined;
+        c.finishedAt = undefined;
+        c.errorMessage = undefined;
+        c.errorStack = undefined;
+        c.friendlyError = undefined;
+        c.annotations = [];
+        c.attachments = [];
+        c.screenshots = [];
+        c.tracePath = undefined;
+        c.steps = [];
+        c.logs = [];
+        c.businessDoc = undefined;
+      } else if (
+        c.status === 'passed' ||
+        c.status === 'failed' ||
+        c.status === 'timedOut' ||
+        c.status === 'skipped'
+      ) {
+        preservedCompleted += 1;
+      }
+    }
+
+    for (const t of normalizedRemaining) {
+      const exists = run.cases.some(
+        (c) =>
+          c.caseKey === t.caseKey ||
+          c.id === t.id ||
+          (normalizePosix(c.file) === normalizePosix(t.file) &&
+            c.title === t.title &&
+            normProject(c.projectName) === normProject(t.projectName))
+      );
+      if (!exists) {
+        run.cases.push({
+          id: t.id,
+          caseKey: t.caseKey,
+          projectName: t.projectName,
+          file: t.file,
+          ...(t.sourceFile ? { sourceFile: t.sourceFile } : {}),
+          line: t.line,
+          title: t.title,
+          suitePath: t.suitePath,
+          status: 'pending',
+          durationMs: 0,
+          annotations: [],
+          attachments: [],
+          screenshots: [],
+          steps: [],
+          logs: [],
+        });
+      }
+    }
+
+    const baseDurationMs = Math.max(0, run.durationMs || 0);
+    const previousRun = await getPreviousCompletedRun(workspace.id, run.id);
+    const envProfile =
+      (run.envProfileId ? await getEnvProfile(run.envProfileId) : null) || undefined;
+
+    const launchOptions: RunOptions = {
+      ...run.options,
+      targets: normalizedRemaining,
+    };
+
+    const existingRunId = this.workspaceLock.get(workspace.id);
+    const isBusy = Boolean(existingRunId && this.activeRuns.has(existingRunId));
+
+    run.status = isBusy ? 'queued' : 'running';
+    run.finishedAt = null;
+    if (opts?.triggeredBy) run.triggeredBy = opts.triggeredBy;
+    if (opts?.triggerSource) run.triggerSource = opts.triggerSource;
+    run.summary = buildRunSummary(workspace.name, run.cases, baseDurationMs, previousRun, run.startedAt);
+    const actionText =
+      opts?.actionLabel || (opts?.includeFailed ? '续跑剩余与失败用例' : '续跑剩余未完成用例');
+    run.rawLogs = [
+      ...(run.rawLogs || []).slice(-450),
+      `[Studio] ${actionText}：本次将执行 ${normalizedRemaining.length} 条，保留此前已完成的 ${preservedCompleted} 条结果${
+        isBusy ? '（当前工作区忙碌，已加入排队队列）' : '...'
+      }`,
+    ];
+
+    const effectiveMeta: StartRunMeta = {
+      triggeredBy: opts?.triggeredBy || run.triggeredBy,
+      triggerSource: opts?.triggerSource || 'resume',
+      envProfile,
+      baseUrl: opts?.baseUrl,
+    };
+
+    if (isBusy) {
+      await saveRunRecord(run);
+      this.queuedRuns.set(run.id, {
+        run,
+        workspace,
+        options: launchOptions,
+        isResume: true,
+        baseDurationMs,
+        meta: effectiveMeta,
+      });
+      const q = this.workspaceQueues.get(workspace.id) || [];
+      q.push(run.id);
+      this.workspaceQueues.set(workspace.id, q);
+
+      this.broadcast({
+        type: 'run:update',
+        runId: run.id,
+        workspaceId: workspace.id,
+        payload: run,
+      });
+      void this.broadcastTasks(run.id, workspace.id);
+      return run;
+    }
+
+    return this.launchRun(workspace, run, launchOptions, {
+      isResume: true,
+      baseDurationMs,
+      meta: effectiveMeta,
+    });
+  }
+
+  private async launchRun(
+    workspace: Workspace,
+    run: TestRunRecord,
+    options: RunOptions,
+    launchMeta?: { isResume?: boolean; baseDurationMs?: number; meta?: StartRunMeta }
+  ): Promise<TestRunRecord> {
     const runId = run.id;
+    const isResume = Boolean(launchMeta?.isResume);
+    const baseDurationMs = Math.max(0, launchMeta?.baseDurationMs ?? 0);
+    const meta = launchMeta?.meta;
     const cliPath = resolvePlaywrightCli(workspace.rootPath);
     const runDir = path.join(RUNS_DIR, runId);
     const artifactsDir = path.join(runDir, 'artifacts');
     fs.mkdirSync(artifactsDir, { recursive: true });
-    const eventsFile = path.join(runDir, 'events.ndjson');
+    const eventsFile = path.join(
+      runDir,
+      isResume ? `events-resume-${Date.now()}.ndjson` : 'events.ndjson'
+    );
     fs.writeFileSync(eventsFile, '', 'utf8');
 
-    const previousRun = getPreviousCompletedRun(workspace.id, runId);
-    const cachedScan = getWorkspaceScan(workspace.id);
+    const [previousRun, cachedScan] = await Promise.all([
+      getPreviousCompletedRun(workspace.id, runId),
+      getWorkspaceScan(workspace.id),
+    ]);
     const normalizedTargets = options.targets;
+    const launchTargetKeys = new Set(normalizedTargets.map((t) => t.caseKey));
 
+    const segmentStartedAt = Date.now();
     run.status = 'running';
-    run.startedAt = new Date().toISOString();
+    if (!isResume) {
+      run.startedAt = new Date(segmentStartedAt).toISOString();
+      run.durationMs = 0;
+    } else {
+      run.durationMs = baseDurationMs;
+    }
     run.finishedAt = null;
-    run.durationMs = 0;
     run.summary = buildRunSummary(
       workspace.name,
       run.cases,
-      0,
+      run.durationMs,
       previousRun,
       run.startedAt
     );
 
-    saveRunRecord(run);
+    await saveRunRecord(run);
 
     // Build Playwright CLI args
     const args: string[] = [cliPath, 'test'];
@@ -386,6 +662,9 @@ export class PlaywrightRunnerService {
     }
     if (options.workers && options.workers > 0) {
       args.push(`--workers=${options.workers}`);
+    }
+    if (options.retries !== undefined && options.retries >= 0) {
+      args.push(`--retries=${options.retries}`);
     }
 
     // Add selected projects & file / grep filters
@@ -515,7 +794,8 @@ export class PlaywrightRunnerService {
       args.push(...uniqueFiles);
     }
 
-    const { env: workspaceEnv, loadedFileKeys, customKeys } = buildWorkspaceRuntimeEnv(workspace);
+    const { env: workspaceEnv, loadedFileKeys, customKeys, effectiveEnvFile } =
+      buildWorkspaceRuntimeEnv(workspace, meta?.envProfile);
     const env: NodeJS.ProcessEnv = {
       ...workspaceEnv,
       FORCE_COLOR: '0',
@@ -525,15 +805,22 @@ export class PlaywrightRunnerService {
       STUDIO_WORKSPACE_ROOT: workspace.rootPath,
     };
 
-    if (loadedFileKeys.length > 0 || customKeys.length > 0) {
+    if (meta?.envProfile || loadedFileKeys.length > 0 || customKeys.length > 0) {
       const parts: string[] = [];
-      if (workspace.envFile && loadedFileKeys.length > 0) {
-        parts.push(`${workspace.envFile} (${loadedFileKeys.length} 项)`);
+      if (meta?.envProfile) {
+        parts.push(`环境方案「${meta.envProfile.name}」`);
+      }
+      if (effectiveEnvFile && loadedFileKeys.length > 0) {
+        parts.push(`${effectiveEnvFile} (${loadedFileKeys.length} 项)`);
       }
       if (customKeys.length > 0) {
-        parts.push(`自定义变量 (${customKeys.length} 项: ${customKeys.slice(0, 6).join(', ')}${customKeys.length > 6 ? '...' : ''})`);
+        parts.push(
+          `自定义变量 (${customKeys.length} 项: ${customKeys.slice(0, 6).join(', ')}${
+            customKeys.length > 6 ? '...' : ''
+          })`
+        );
       }
-      run.rawLogs.push(`[Studio] 已注入工作区环境变量：${parts.join(' + ')}`);
+      run.rawLogs.push(`[Studio] 已注入运行环境：${parts.join(' + ')}`);
     }
 
     const child = spawn(process.execPath, args, {
@@ -552,7 +839,15 @@ export class PlaywrightRunnerService {
       pollTimer: setInterval(() => this.flushEvents(state), 180),
       previousRun,
       stoppedByUser: false,
-      artifactCounter: 0,
+      artifactCounter: this.getNextArtifactCounter(artifactsDir),
+      baseDurationMs,
+      segmentStartedAt,
+      launchTargetKeys,
+      explicitWebhookId: meta?.explicitWebhookId,
+      scheduledJobId: meta?.scheduledJobId,
+      baseUrl: meta?.baseUrl,
+      saveChain: Promise.resolve(),
+      lastDbSavedAt: Date.now(),
     };
 
     this.activeRuns.set(runId, state);
@@ -579,7 +874,7 @@ export class PlaywrightRunnerService {
 
     child.on('error', (err) => {
       state.run.rawLogs.push(`[Studio Error] ${err.message}`);
-      this.finalizeRun(state, 'error');
+      void this.finalizeRun(state, 'error');
     });
 
     child.on('close', (code) => {
@@ -592,7 +887,7 @@ export class PlaywrightRunnerService {
         : anyFail || (code !== 0 && code !== null)
         ? 'failed'
         : 'passed';
-      this.finalizeRun(state, finalStatus);
+      void this.finalizeRun(state, finalStatus);
     });
 
     this.broadcast({
@@ -601,12 +896,12 @@ export class PlaywrightRunnerService {
       workspaceId: workspace.id,
       payload: run,
     });
-    this.broadcastTasks(runId, workspace.id);
+    void this.broadcastTasks(runId, workspace.id);
 
     return run;
   }
 
-  private pumpWorkspaceQueue(workspaceId: string): void {
+  private async pumpWorkspaceQueue(workspaceId: string): Promise<void> {
     const queue = this.workspaceQueues.get(workspaceId);
     if (!queue || queue.length === 0) return;
 
@@ -621,7 +916,11 @@ export class PlaywrightRunnerService {
 
       try {
         queued.run.rawLogs.push('[Studio] 前序任务已完成，开始执行当前排队任务...');
-        this.launchRun(queued.workspace, queued.run, queued.options);
+        await this.launchRun(queued.workspace, queued.run, queued.options, {
+          isResume: queued.isResume,
+          baseDurationMs: queued.baseDurationMs,
+          meta: queued.meta,
+        });
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -629,23 +928,25 @@ export class PlaywrightRunnerService {
         queued.run.finishedAt = new Date().toISOString();
         queued.run.rawLogs.push(`[Studio Error] 排队任务启动失败：${msg}`);
         for (const c of queued.run.cases) {
-          c.status = 'failed';
-          c.errorMessage = msg;
-          c.friendlyError = buildFriendlyError(msg);
+          if (c.status === 'pending' || c.status === 'running') {
+            c.status = 'failed';
+            c.errorMessage = msg;
+            c.friendlyError = buildFriendlyError(msg);
+          }
         }
-        saveRunRecord(queued.run);
+        await saveRunRecord(queued.run);
         this.broadcast({
           type: 'run:complete',
           runId: queued.run.id,
           workspaceId,
           payload: queued.run,
         });
-        this.broadcastTasks(queued.run.id, workspaceId);
+        void this.broadcastTasks(queued.run.id, workspaceId);
       }
     }
   }
 
-  stopRun(runId: string): boolean {
+  async stopRun(runId: string): Promise<boolean> {
     const queued = this.queuedRuns.get(runId);
     if (queued) {
       this.queuedRuns.delete(runId);
@@ -666,18 +967,18 @@ export class PlaywrightRunnerService {
       queued.run.summary = buildRunSummary(
         queued.run.workspaceName,
         queued.run.cases,
-        0,
+        queued.run.durationMs || 0,
         null,
         queued.run.startedAt
       );
-      saveRunRecord(queued.run);
+      await saveRunRecord(queued.run);
       this.broadcast({
         type: 'run:complete',
         runId: queued.run.id,
         workspaceId: queued.workspace.id,
         payload: queued.run,
       });
-      this.broadcastTasks(queued.run.id, queued.workspace.id);
+      void this.broadcastTasks(queued.run.id, queued.workspace.id);
       return true;
     }
 
@@ -1012,7 +1313,9 @@ export class PlaywrightRunnerService {
     }
 
     if (changed) {
-      state.run.durationMs = Date.now() - new Date(state.run.startedAt).getTime();
+      const now = Date.now();
+      state.run.durationMs =
+        state.baseDurationMs + Math.max(0, now - state.segmentStartedAt);
       state.run.summary = buildRunSummary(
         state.run.workspaceName,
         state.run.cases,
@@ -1020,25 +1323,37 @@ export class PlaywrightRunnerService {
         state.previousRun,
         state.run.startedAt
       );
-      saveRunRecord(state.run);
+      // Throttle heavy LONGTEXT MySQL writes during active runs (at most once every 1.5s; finalizeRun always flushes immediately)
+      if (now - state.lastDbSavedAt >= 1500) {
+        state.lastDbSavedAt = now;
+        const snapshot = JSON.parse(JSON.stringify(state.run)) as TestRunRecord;
+        state.saveChain = state.saveChain
+          .then(() => saveRunRecord(snapshot))
+          .catch(() => {});
+      }
       this.broadcast({
         type: 'run:update',
         runId: state.run.id,
         workspaceId: state.run.workspaceId,
         payload: state.run,
       });
-      this.broadcastTasks(state.run.id, state.run.workspaceId);
+      void this.broadcastTasks(state.run.id, state.run.workspaceId);
     }
   }
 
-  private finalizeRun(state: ActiveRunState, finalStatus: TestRunRecord['status']): void {
+  private async finalizeRun(
+    state: ActiveRunState,
+    finalStatus: TestRunRecord['status']
+  ): Promise<void> {
     clearInterval(state.pollTimer);
     if (!this.activeRuns.has(state.run.id)) return;
 
-    // If Playwright exited with an error before executing any case (e.g. "Error: No tests found."
-    // or config/webServer startup failure), surface the failure on the pending cases instead of hiding them as skipped.
+    const segmentTargetCases =
+      state.launchTargetKeys.size > 0
+        ? state.run.cases.filter((c) => state.launchTargetKeys.has(c.caseKey))
+        : state.run.cases;
     const noCaseExecuted =
-      state.run.cases.length > 0 && state.run.cases.every((c) => c.status === 'pending');
+      segmentTargetCases.length > 0 && segmentTargetCases.every((c) => c.status === 'pending');
     const isStartupFailure =
       !state.stoppedByUser &&
       noCaseExecuted &&
@@ -1046,18 +1361,19 @@ export class PlaywrightRunnerService {
 
     if (isStartupFailure) {
       const meaningfulLogs = state.run.rawLogs.filter(
-        (l) => l.trim() && !l.startsWith('[Studio] 已注入工作区环境变量')
+        (l) => l.trim() && !l.startsWith('[Studio] 已注入')
       );
       const rawError =
-        meaningfulLogs.slice(0, 8).join('\n') || 'Playwright 进程异常退出，未能启动测试用例。';
+        meaningfulLogs.slice(-8).join('\n') || 'Playwright 进程异常退出，未能启动测试用例。';
       const friendly = buildFriendlyError(rawError);
-      for (const c of state.run.cases) {
-        c.status = 'failed';
-        c.errorMessage = rawError;
-        c.friendlyError = friendly;
+      for (const c of segmentTargetCases) {
+        if (c.status === 'pending') {
+          c.status = 'failed';
+          c.errorMessage = rawError;
+          c.friendlyError = friendly;
+        }
       }
     } else {
-      // Any cases that stayed pending/running when stopped
       for (const c of state.run.cases) {
         if (c.status === 'running' || c.status === 'pending') {
           c.status = state.stoppedByUser ? 'interrupted' : 'skipped';
@@ -1068,9 +1384,12 @@ export class PlaywrightRunnerService {
     state.run.status = finalStatus;
     state.run.finishedAt = new Date().toISOString();
     state.run.durationMs =
-      new Date(state.run.finishedAt).getTime() - new Date(state.run.startedAt).getTime();
+      state.baseDurationMs +
+      Math.max(0, new Date(state.run.finishedAt).getTime() - state.segmentStartedAt);
     for (const c of state.run.cases) {
-      c.businessDoc = extractCaseBusinessDoc(state.workspaceRoot, c);
+      if (!c.businessDoc || state.launchTargetKeys.has(c.caseKey)) {
+        c.businessDoc = extractCaseBusinessDoc(state.workspaceRoot, c);
+      }
     }
     state.run.summary = buildRunSummary(
       state.run.workspaceName,
@@ -1080,10 +1399,18 @@ export class PlaywrightRunnerService {
       state.run.startedAt
     );
 
-    saveRunRecord(state.run);
+    await state.saveChain.catch(() => {});
+    await saveRunRecord(state.run);
     this.activeRuns.delete(state.run.id);
     if (this.workspaceLock.get(state.run.workspaceId) === state.run.id) {
       this.workspaceLock.delete(state.run.workspaceId);
+    }
+
+    if (state.scheduledJobId) {
+      void updateScheduledJob(state.scheduledJobId, {
+        lastStatus: finalStatus,
+        lastRunId: state.run.id,
+      }).catch(() => {});
     }
 
     this.broadcast({
@@ -1092,9 +1419,15 @@ export class PlaywrightRunnerService {
       workspaceId: state.run.workspaceId,
       payload: state.run,
     });
-    this.broadcastTasks(state.run.id, state.run.workspaceId);
+    void this.broadcastTasks(state.run.id, state.run.workspaceId);
+
+    // Fire webhook notifications asynchronously
+    void notifyRunCompleted(state.run, {
+      explicitWebhookId: state.explicitWebhookId,
+      baseUrl: state.baseUrl,
+    }).catch(() => {});
 
     // Automatically launch the next queued run for this workspace, if any
-    this.pumpWorkspaceQueue(state.run.workspaceId);
+    void this.pumpWorkspaceQueue(state.run.workspaceId);
   }
 }

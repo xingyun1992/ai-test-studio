@@ -5,6 +5,18 @@ export interface WorkspaceEnvVar {
   secret?: boolean;
 }
 
+export interface WorkspaceEnvProfile {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  envFile: string;
+  envVars: WorkspaceEnvVar[];
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Workspace {
   id: string;
   name: string;
@@ -20,6 +32,7 @@ export interface Workspace {
 export interface WorkspaceOverview extends Workspace {
   configFiles: string[];
   envFiles: string[];
+  envProfiles?: WorkspaceEnvProfile[];
   activeEnvCount: number;
   hasPlaywrightPkg: boolean;
   playwrightResolvedFrom?: string | null;
@@ -91,6 +104,9 @@ export interface RunOptions {
   slowMo: number;
   traceMode: 'on' | 'retain-on-failure' | 'off';
   workers?: number;
+  retries?: number;
+  envProfileId?: string;
+  envProfileName?: string;
   targets: RunCaseTarget[];
   label?: string;
 }
@@ -341,6 +357,8 @@ export interface RunSummary {
 
 export type RunStatus = 'queued' | 'running' | 'passed' | 'failed' | 'stopped' | 'error';
 
+export type TriggerSource = 'manual' | 'schedule' | 'rerun' | 'resume';
+
 export interface TaskQueueItem {
   id: string;
   workspaceId: string;
@@ -348,6 +366,9 @@ export interface TaskQueueItem {
   configFile: string;
   status: RunStatus;
   label?: string;
+  envProfileName?: string;
+  triggeredBy?: string;
+  triggerSource?: TriggerSource;
   startedAt: string;
   finishedAt: string | null;
   durationMs: number;
@@ -374,6 +395,11 @@ export interface TestRunRecord {
   startedAt: string;
   finishedAt: string | null;
   durationMs: number;
+  envProfileId?: string;
+  envProfileName?: string;
+  triggeredBy?: string;
+  triggerSource?: TriggerSource;
+  artifactsCleanedAt?: string | null;
   options: RunOptions;
   cases: RunCaseResult[];
   summary: RunSummary;
@@ -396,6 +422,10 @@ export interface RunListItem {
   passRate: number;
   newFailures: number;
   label?: string;
+  envProfileName?: string;
+  triggeredBy?: string;
+  triggerSource?: TriggerSource;
+  artifactsCleanedAt?: string | null;
 }
 
 export interface FsEntry {
@@ -450,6 +480,7 @@ export interface AuthUser {
   username: string;
   displayName: string;
   role: 'admin' | 'member';
+  disabled?: boolean;
   createdAt: string;
 }
 
@@ -465,6 +496,141 @@ export interface EnvFileContentResponse {
   rawContent: string;
   vars: WorkspaceEnvVar[];
   exists: boolean;
+}
+
+export type WebhookProvider = 'feishu' | 'dingtalk' | 'wecom' | 'custom';
+
+export interface NotificationWebhook {
+  id: string;
+  name: string;
+  provider: WebhookProvider;
+  url: string;
+  secret?: string;
+  notifyOn: 'all' | 'failed';
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduledJob {
+  id: string;
+  workspaceId: string;
+  workspaceName?: string;
+  name: string;
+  cronExpr: string;
+  presetId: string;
+  presetName?: string;
+  envProfileId?: string;
+  envProfileName?: string;
+  headed: boolean;
+  workers?: number;
+  retries?: number;
+  traceMode: 'on' | 'retain-on-failure' | 'off';
+  enabled: boolean;
+  webhookId?: string;
+  lastRunAt: string | null;
+  lastRunId: string | null;
+  lastStatus: RunStatus | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RetentionPolicy {
+  autoCleanEnabled: boolean;
+  retentionDays: number;
+  keepRecentRuns: number;
+  lastCleanedAt?: string | null;
+  lastFreedBytes?: number;
+}
+
+export interface DiskUsageSummary {
+  totalBytes: number;
+  runCountOnDisk: number;
+  cleanedRunsCount: number;
+  topRuns: Array<{
+    runId: string;
+    workspaceName: string;
+    startedAt: string;
+    bytes: number;
+    label?: string;
+  }>;
+  policy: RetentionPolicy;
+}
+
+export interface RunDiffCaseItem {
+  caseKey: string;
+  title: string;
+  file: string;
+  projectName: string;
+  baseStatus?: CaseStatus;
+  compareStatus?: CaseStatus;
+  baseDurationMs: number;
+  compareDurationMs: number;
+  deltaDurationMs: number;
+  baseError?: string;
+  compareError?: string;
+  changeKind: 'regressed' | 'fixed' | 'still_failed' | 'still_passed' | 'added' | 'removed' | 'other';
+}
+
+export interface RunDiffResponse {
+  baseRun: RunListItem;
+  compareRun: RunListItem;
+  summary: {
+    regressed: number;
+    fixed: number;
+    stillFailed: number;
+    stillPassed: number;
+    added: number;
+    removed: number;
+    slowerCount: number;
+    passRateDelta: number;
+    durationDeltaMs: number;
+  };
+  cases: RunDiffCaseItem[];
+}
+
+export interface SystemDbInfo {
+  engine: 'mysql';
+  host: string;
+  port: number;
+  database: string;
+  connected: boolean;
+}
+
+export interface ApiTokenItem {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  userId: string;
+  username?: string;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface FlakyCaseItem {
+  caseKey: string;
+  title: string;
+  file: string;
+  workspaceId: string;
+  workspaceName: string;
+  totalRuns: number;
+  failedRuns: number;
+  passedRuns: number;
+  flakyFlips: number;
+  failureRate: number;
+  avgDurationMs: number;
+  lastStatus: CaseStatus;
+  lastFailedRunId?: string;
+  lastFailedAt?: string;
+  lastError?: string;
+}
+
+export interface FlakyAnalyticsResponse {
+  analyzedRuns: number;
+  flakyCount: number;
+  topFailingCount: number;
+  items: FlakyCaseItem[];
 }
 
 export interface WsServerMessage {

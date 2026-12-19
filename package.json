@@ -30,6 +30,7 @@
     "build:server": "tsc -p tsconfig.server.json",
     "build": "npm run build:web && npm run build:server",
     "start": "node dist/server/index.js",
+    "migrate:mysql": "tsx scripts/migrate-sqlite-to-mysql.ts",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p web/tsconfig.json --noEmit"
   },
   "dependencies": {
@@ -37,6 +38,7 @@
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "lucide-react": "^0.511.0",
+    "mysql2": "^3.27.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "ws": "^8.18.2"

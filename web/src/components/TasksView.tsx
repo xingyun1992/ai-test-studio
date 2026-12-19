@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
   Search,
   FolderOpen,
   FileBarChart2,
+  User,
 } from 'lucide-react';
 import type { RunListItem, TaskQueueItem, WorkspaceOverview } from '@shared/types';
 import { formatDuration } from '../api';
@@ -38,6 +39,8 @@ interface MergedTaskRow {
   configFile: string;
   status: TaskQueueItem['status'];
   label?: string;
+  envProfileName?: string;
+  triggeredBy?: string;
   startedAt: string;
   finishedAt: string | null;
   durationMs: number;
@@ -69,6 +72,11 @@ export const TasksView: React.FC<Props> = ({
   const [projectFilter, setProjectFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const tasksSyncedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    tasksSyncedAtRef.current = Date.now();
+  }, [tasks]);
 
   const mergedTasks = useMemo<MergedTaskRow[]>(() => {
     const byId = new Map<string, MergedTaskRow>();
@@ -94,6 +102,8 @@ export const TasksView: React.FC<Props> = ({
         configFile: r.configFile,
         status: r.status,
         label: r.label,
+        envProfileName: r.envProfileName,
+        triggeredBy: r.triggeredBy,
         startedAt: r.startedAt,
         finishedAt: r.finishedAt,
         durationMs: r.durationMs,
@@ -271,7 +281,7 @@ export const TasksView: React.FC<Props> = ({
               const completed = Math.min(total, task.completed || 0);
               const pct = task.total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
               const liveDuration = isRunning
-                ? Math.max(task.durationMs || 0, nowMs - new Date(task.startedAt).getTime())
+                ? (task.durationMs || 0) + Math.max(0, nowMs - tasksSyncedAtRef.current)
                 : task.durationMs || 0;
 
               return (
@@ -320,6 +330,19 @@ export const TasksView: React.FC<Props> = ({
                           <FolderOpen className="h-3 w-3 text-blue-400" />
                           {task.workspaceName}
                         </span>
+
+                        {task.envProfileName && (
+                          <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[10.5px] text-violet-300">
+                            {task.envProfileName}
+                          </span>
+                        )}
+
+                        {task.triggeredBy && (
+                          <span className="inline-flex items-center gap-1 rounded bg-slate-800/70 px-1.5 py-0.5 text-[10.5px] text-slate-400">
+                            <User className="h-3 w-3" />
+                            {task.triggeredBy}
+                          </span>
+                        )}
 
                         <span className="truncate text-sm font-semibold text-slate-100">
                           {task.label || `勾选测试任务（${task.total} 条用例）`}

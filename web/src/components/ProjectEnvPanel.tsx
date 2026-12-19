@@ -17,8 +17,10 @@ import {
   CheckCircle2,
   Info,
   Check,
+  Layers,
+  Star,
 } from 'lucide-react';
-import type { WorkspaceEnvVar, WorkspaceOverview } from '@shared/types';
+import type { WorkspaceEnvProfile, WorkspaceEnvVar, WorkspaceOverview } from '@shared/types';
 import {
   formatDotEnvText,
   isLikelySecretEnvKey,
@@ -68,6 +70,17 @@ export const ProjectEnvPanel: React.FC<Props> = ({ workspace, onSaved }) => {
   const [overrideRevealed, setOverrideRevealed] = useState<Set<string>>(new Set());
   const [savingOverrides, setSavingOverrides] = useState(false);
 
+  // Section 3: Multi-Environment Profiles
+  const [profiles, setProfiles] = useState<WorkspaceEnvProfile[]>([]);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState('');
+  const [profileDesc, setProfileDesc] = useState('');
+  const [profileEnvFile, setProfileEnvFile] = useState('');
+  const [profileVarsText, setProfileVarsText] = useState('');
+  const [profileIsDefault, setProfileIsDefault] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [showProfileForm, setShowProfileForm] = useState(false);
+
   const loadDiskFile = useCallback(
     async (wsId: string, fileName: string) => {
       if (!fileName) {
@@ -108,6 +121,8 @@ export const ProjectEnvPanel: React.FC<Props> = ({ workspace, onSaved }) => {
         setOverrideRows(toRows(res.envVars || []));
         setOverrideRawText(formatDotEnvText(res.envVars || []));
         setOverrideRevealed(new Set());
+        setProfiles(res.envProfiles || []);
+        setShowProfileForm(false);
 
         const initialFile =
           (res.envFile && res.envFiles.includes(res.envFile) ? res.envFile : res.envFiles[0]) || '';
@@ -295,6 +310,77 @@ export const ProjectEnvPanel: React.FC<Props> = ({ workspace, onSaved }) => {
       setError((err as Error).message);
     } finally {
       setSavingOverrides(false);
+    }
+  };
+
+  const openNewProfileForm = () => {
+    setEditingProfileId(null);
+    setProfileName('');
+    setProfileDesc('');
+    setProfileEnvFile(envFiles[0] || '');
+    setProfileVarsText('');
+    setProfileIsDefault(profiles.length === 0);
+    setShowProfileForm(true);
+  };
+
+  const openEditProfileForm = (p: WorkspaceEnvProfile) => {
+    setEditingProfileId(p.id);
+    setProfileName(p.name);
+    setProfileDesc(p.description || '');
+    setProfileEnvFile(p.envFile || '');
+    setProfileVarsText(formatDotEnvText(p.envVars || []));
+    setProfileIsDefault(p.isDefault);
+    setShowProfileForm(true);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profileName.trim()) {
+      setError('请输入环境方案名称');
+      return;
+    }
+    setSavingProfile(true);
+    setError('');
+    try {
+      const parsedVars = parseBulkEditorEnvText(profileVarsText);
+      if (editingProfileId) {
+        await api.updateEnvProfile(workspace.id, editingProfileId, {
+          name: profileName.trim(),
+          description: profileDesc.trim(),
+          envFile: profileEnvFile,
+          envVars: parsedVars,
+          isDefault: profileIsDefault,
+        });
+      } else {
+        await api.createEnvProfile(workspace.id, {
+          name: profileName.trim(),
+          description: profileDesc.trim(),
+          envFile: profileEnvFile,
+          envVars: parsedVars,
+          isDefault: profileIsDefault,
+        });
+      }
+      const refreshed = await api.listEnvProfiles(workspace.id);
+      setProfiles(refreshed.profiles);
+      setShowProfileForm(false);
+      await onSaved(false);
+      setNotice(`环境方案「${profileName.trim()}」已保存，发起测试时可直接切换。`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleDeleteProfile = async (p: WorkspaceEnvProfile) => {
+    if (!window.confirm(`确认删除环境方案「${p.name}」？`)) return;
+    try {
+      await api.deleteEnvProfile(workspace.id, p.id);
+      setProfiles((prev) => prev.filter((item) => item.id !== p.id));
+      await onSaved(false);
+      setNotice(`已删除环境方案「${p.name}」`);
+    } catch (err) {
+      setError((err as Error).message);
     }
   };
 
@@ -808,6 +894,183 @@ export const ProjectEnvPanel: React.FC<Props> = ({ workspace, onSaved }) => {
                 </button>
               </div>
             </div>
+          </div>
+        </section>
+
+        {/* Section 3: Multi-Environment Profiles */}
+        <section className="rounded-xl border border-slate-800 bg-slate-900/60">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-500/15 text-violet-400">
+                <Layers className="h-4 w-4" />
+              </span>
+              <div>
+                <h2 className="text-xs font-bold text-slate-100">
+                  3. 多环境方案（测试 / 预发 / 多租户一键切换）
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  配置多套独立环境方案后，发起测试或定时巡检时可直接下拉选择运行环境，并在报告中留痕
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={openNewProfileForm}
+              className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-500"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              新建环境方案
+            </button>
+          </div>
+
+          <div className="space-y-4 p-5">
+            {showProfileForm && (
+              <form
+                onSubmit={handleSaveProfile}
+                className="space-y-3 rounded-xl border border-violet-500/35 bg-slate-950/80 p-4 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-violet-200">
+                    {editingProfileId ? '编辑环境方案' : '新建环境方案'}
+                  </span>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={profileIsDefault}
+                      onChange={(e) => setProfileIsDefault(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    设为默认运行环境
+                  </label>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">方案名称 *</label>
+                    <input
+                      required
+                      value={profileName}
+                      onChange={(e) => setProfileName(e.target.value)}
+                      placeholder="如：测试环境 / 预发环境 / 租户A"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-violet-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">关联 .env 文件</label>
+                    <select
+                      value={profileEnvFile}
+                      onChange={(e) => setProfileEnvFile(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-violet-500 focus:outline-none"
+                    >
+                      <option value="">不加载外部 .env</option>
+                      {envFiles.map((f) => (
+                        <option key={f} value={f}>
+                          {f}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">说明（选填）</label>
+                    <input
+                      value={profileDesc}
+                      onChange={(e) => setProfileDesc(e.target.value)}
+                      placeholder="例如：指向 staging-erp 域名"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-violet-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-400">
+                    本方案专属环境变量（KEY=VALUE，每行一条）
+                  </label>
+                  <textarea
+                    rows={5}
+                    value={profileVarsText}
+                    onChange={(e) => setProfileVarsText(e.target.value)}
+                    placeholder={'BASE_URL=https://staging.example.com\nTENANT_CODE=demo_a'}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 font-mono text-xs text-slate-100 focus:border-violet-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileForm(false)}
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingProfile}
+                    className="rounded-lg bg-violet-600 px-3.5 py-1.5 font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+                  >
+                    {savingProfile ? '保存中...' : '保存环境方案'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {profiles.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 px-4 py-6 text-center text-xs text-slate-500">
+                尚未创建多环境方案（当前所有运行默认使用上方项目基础环境配置）。
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800/80 overflow-hidden rounded-xl border border-slate-800 bg-slate-950/50">
+                {profiles.map((p) => {
+                  const activeVarCount = (p.envVars || []).filter((v) => v.enabled && v.key.trim()).length;
+                  return (
+                    <div
+                      key={p.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-slate-100">{p.name}</span>
+                          {p.isDefault && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                              <Star className="h-2.5 w-2.5 fill-current" /> 默认
+                            </span>
+                          )}
+                          {p.envFile && (
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                              {p.envFile}
+                            </span>
+                          )}
+                          <span className="font-mono text-[10.5px] text-slate-500">
+                            {activeVarCount} 项覆盖变量
+                          </span>
+                        </div>
+                        {p.description && (
+                          <div className="text-[11px] text-slate-400">{p.description}</div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditProfileForm(p)}
+                          className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProfile(p)}
+                          className="rounded-md p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                          title="删除环境方案"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </section>
       </div>

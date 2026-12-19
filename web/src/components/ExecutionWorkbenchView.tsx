@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Loader2,
@@ -9,6 +9,9 @@ import {
   Square,
   SlidersHorizontal,
   FolderOpen,
+  Link2,
+  Check,
+  User,
 } from 'lucide-react';
 import type {
   RunCaseResult,
@@ -62,7 +65,13 @@ export const ExecutionWorkbenchView: React.FC<Props> = ({
   const [activeTab, setActiveTab] = useState<1 | 2 | 3 | 4>(initialTab);
   const [selectedCaseKey, setSelectedCaseKey] = useState<string | null>(null);
   const [followRunning, setFollowRunning] = useState<boolean>(initialFocusRunning);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  const durationAnchorRef = useRef<{ runId: string; baseMs: number; syncedAt: number }>({
+    runId: run.id,
+    baseMs: run.durationMs || 0,
+    syncedAt: Date.now(),
+  });
 
   const isRunning = run.status === 'running';
   const isQueued = run.status === 'queued';
@@ -70,6 +79,15 @@ export const ExecutionWorkbenchView: React.FC<Props> = ({
   useEffect(() => {
     setActiveTab(initialTab);
   }, [run.id, initialTab]);
+
+  // Keep elapsed duration anchor synced whenever server reports updated durationMs (handles stop/resume pauses cleanly)
+  useEffect(() => {
+    durationAnchorRef.current = {
+      runId: run.id,
+      baseMs: run.durationMs || 0,
+      syncedAt: Date.now(),
+    };
+  }, [run.id, run.durationMs, isRunning]);
 
   // Pick initial case when run changes
   useEffect(() => {
@@ -80,6 +98,13 @@ export const ExecutionWorkbenchView: React.FC<Props> = ({
     setSelectedCaseKey((runningCase || firstBiz)?.caseKey || null);
     setFollowRunning(run.status === 'running' && initialFocusRunning);
   }, [run.id]);
+
+  // Re-enable auto-follow when a stopped/queued run transitions into running (e.g. in-place resume)
+  useEffect(() => {
+    if (isRunning) {
+      setFollowRunning(true);
+    }
+  }, [isRunning]);
 
   // Auto-follow currently executing case while running if enabled
   useEffect(() => {
@@ -128,7 +153,10 @@ export const ExecutionWorkbenchView: React.FC<Props> = ({
       run.cases.find((c) => c.status === 'running' && !c.file.includes('.setup.')) ||
       run.cases.find((c) => c.status === 'running');
     const elapsedMs = isRunning
-      ? Math.max(run.durationMs || 0, liveNowMs - new Date(run.startedAt).getTime())
+      ? durationAnchorRef.current.runId === run.id
+        ? durationAnchorRef.current.baseMs +
+          Math.max(0, liveNowMs - durationAnchorRef.current.syncedAt)
+        : run.durationMs || 0
       : run.durationMs || 0;
     return {
       total,
@@ -189,22 +217,58 @@ export const ExecutionWorkbenchView: React.FC<Props> = ({
             )}
 
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-100">
                 <FolderOpen className="h-3.5 w-3.5 shrink-0 text-blue-400" />
                 <span className="truncate">{run.workspaceName}</span>
+                {run.envProfileName && (
+                  <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                    {run.envProfileName}
+                  </span>
+                )}
                 {run.options.label && (
                   <span className="truncate text-slate-400">· {run.options.label}</span>
                 )}
               </div>
-              <div className="font-mono text-[10px] text-slate-500">
-                {run.configFile} · 勾选 {progress.total} 条用例 · 耗时{' '}
-                {formatDuration(progress.elapsedMs)}
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-500">
+                <span>
+                  {run.configFile} · 勾选 {progress.total} 条用例 · 耗时{' '}
+                  {formatDuration(progress.elapsedMs)}
+                </span>
+                {run.triggeredBy && (
+                  <span className="inline-flex items-center gap-0.5 font-sans text-slate-400">
+                    <User className="h-2.5 w-2.5" />
+                    {run.triggeredBy}
+                  </span>
+                )}
               </div>
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-2 text-xs">
+          <button
+            onClick={() => {
+              const url = window.location.href;
+              navigator.clipboard?.writeText(url).catch(() => {});
+              setCopiedLink(true);
+              window.setTimeout(() => setCopiedLink(false), 1800);
+            }}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-300 transition hover:border-slate-600 hover:text-white"
+            title="复制当前任务页面链接发给同事"
+          >
+            {copiedLink ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="text-emerald-300">已复制链接</span>
+              </>
+            ) : (
+              <>
+                <Link2 className="h-3.5 w-3.5" />
+                分享链接
+              </>
+            )}
+          </button>
+
           <button
             onClick={() => onGoProjectEnv(run.workspaceId)}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-300 transition hover:border-slate-600 hover:text-white"
