@@ -1,4 +1,7 @@
 import type {
+  AuthStatusResponse,
+  AuthUser,
+  EnvFileContentResponse,
   FsEntry,
   RunApiCallsResponse,
   RunListItem,
@@ -14,12 +17,22 @@ import type {
   WsServerMessage,
 } from '@shared/types';
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+async function request<T>(url: string, init?: RequestInit, suppressAuthRedirect = false): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !suppressAuthRedirect) {
+    unauthorizedHandler?.();
+  }
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `请求失败 (${res.status})`);
   }
@@ -27,6 +40,24 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // Authentication
+  getAuthStatus: () => request<AuthStatusResponse>('/api/auth/status', undefined, true),
+  login: (body: { username: string; password: string; remember?: boolean }) =>
+    request<{ user: AuthUser; token: string; expiresAt: string }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      true
+    ),
+  logout: () =>
+    request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, true),
+  changePassword: (body: { currentPassword: string; newPassword: string }) =>
+    request<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   listWorkspaces: () => request<{ workspaces: WorkspaceOverview[] }>('/api/workspaces'),
   createWorkspace: (body: {
     name: string;
@@ -65,6 +96,20 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ fileName }),
+      }
+    ),
+  getWorkspaceEnvFileContent: (id: string, fileName: string) =>
+    request<EnvFileContentResponse>(
+      `/api/workspaces/${encodeURIComponent(id)}/env-files/content?fileName=${encodeURIComponent(
+        fileName
+      )}`
+    ),
+  saveWorkspaceEnvFileContent: (id: string, body: { fileName: string; rawContent: string }) =>
+    request<{ fileName: string; rawContent: string; vars: WorkspaceEnvVar[]; envFiles: string[] }>(
+      `/api/workspaces/${encodeURIComponent(id)}/env-files/content`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
       }
     ),
   deleteWorkspace: (id: string) =>
@@ -111,12 +156,14 @@ export const api = {
     request<{ cancelled: boolean; path: string | null; configs: string[] }>('/api/fs/pick-folder', {
       method: 'POST',
     }),
-  listTasks: (limit = 12) =>
+  listTasks: (limit = 30) =>
     request<{ tasks: TaskQueueItem[] }>(`/api/tasks?limit=${limit}`),
-  listRuns: (workspaceId: string) =>
-    request<{ runs: RunListItem[] }>(
-      `/api/runs?workspaceId=${encodeURIComponent(workspaceId)}&limit=100`
-    ),
+  listRuns: (workspaceId?: string, limit = 100) => {
+    const qs = new URLSearchParams();
+    if (workspaceId) qs.set('workspaceId', workspaceId);
+    qs.set('limit', String(limit));
+    return request<{ runs: RunListItem[] }>(`/api/runs?${qs.toString()}`);
+  },
   getRun: (runId: string) =>
     request<{ run: TestRunRecord }>(`/api/runs/${encodeURIComponent(runId)}`),
   updateRunLabel: (runId: string, label: string) =>
@@ -145,6 +192,14 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/rerun-failed`,
       {
         method: 'POST',
+      }
+    ),
+  resumeRun: (runId: string, includeFailed = false) =>
+    request<{ run: TestRunRecord; queuePosition?: number | null; resumedCount: number }>(
+      `/api/runs/${encodeURIComponent(runId)}/resume`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ includeFailed }),
       }
     ),
   openTrace: (runId: string, tracePath: string) =>

@@ -8,14 +8,19 @@ import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { RunOptions, WorkspaceOverview, WsServerMessage } from '../shared/types.js';
 import {
+  authenticateUser,
   createPreset,
+  createSession,
   createWorkspace,
   deletePreset,
   deleteRunRecord,
+  deleteSession,
   deleteWorkspace,
   getRunRecord,
+  getSessionUser,
   getWorkspace,
   getWorkspaceScan,
+  isUsingDefaultAdminAccount,
   listPresets,
   listRuns,
   listWorkspaces,
@@ -24,6 +29,7 @@ import {
   saveWorkspaceScan,
   STUDIO_ROOT,
   updateRunLabel,
+  updateUserPassword,
   updateWorkspace,
 } from './db.js';
 import { PlaywrightRunnerService } from './services/playwright-runner.js';
@@ -40,7 +46,9 @@ import {
 import {
   findWorkspaceEnvFiles,
   readWorkspaceEnvFile,
+  readWorkspaceEnvFileDetailed,
   sanitizeEnvVars,
+  writeWorkspaceEnvFile,
 } from './services/env-loader.js';
 import { exportRunAsHtml, exportRunAsMarkdown } from './services/report-exporter.js';
 import { getTraceFrameBuffer, getTraceFrames } from './services/trace-frames.js';
@@ -53,14 +61,56 @@ const HOST = process.env.STUDIO_HOST || '127.0.0.1';
 markStaleRunningRunsAsStopped();
 
 const app = express();
-app.use(cors());
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '5mb' }));
+
+const SESSION_COOKIE_NAME = 'studio_session';
+
+function extractSessionTokenFromHeaders(headers: http.IncomingHttpHeaders): string | null {
+  const authHeader = typeof headers.authorization === 'string' ? headers.authorization : '';
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+  const cookieHeader = typeof headers.cookie === 'string' ? headers.cookie : '';
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === SESSION_COOKIE_NAME) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function setSessionCookie(res: express.Response, token: string, ttlDays: number): void {
+  const maxAge = Math.max(1, ttlDays) * 24 * 60 * 60;
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`
+  );
+}
+
+function clearSessionCookie(res: express.Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+  );
+}
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 const wsClients = new Set<WebSocket>();
 
-wss.on('connection', (socket) => {
+wss.on('connection', (socket, req) => {
+  const token = extractSessionTokenFromHeaders(req.headers);
+  const user = getSessionUser(token);
+  if (!user) {
+    socket.close(4401, 'Unauthorized');
+    return;
+  }
   wsClients.add(socket);
   socket.on('close', () => wsClients.delete(socket));
   try {
@@ -90,6 +140,87 @@ const runner = new PlaywrightRunnerService(broadcast);
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, host: HOST, port: PORT, studioRoot: STUDIO_ROOT });
+});
+
+// Authentication endpoints
+app.get('/api/auth/status', (req, res) => {
+  const token = extractSessionTokenFromHeaders(req.headers);
+  const user = getSessionUser(token);
+  const defaults = isUsingDefaultAdminAccount();
+  res.json({
+    authenticated: Boolean(user),
+    user,
+    usingDefaultAdmin: defaults.usingDefaultAdmin,
+    defaultUsername: defaults.defaultUsername,
+  });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const token = extractSessionTokenFromHeaders(req.headers);
+  const user = getSessionUser(token);
+  if (!user) {
+    res.status(401).json({ error: '登录已失效，请重新登录' });
+    return;
+  }
+  res.json({ user });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { username, password, remember } = req.body as {
+    username?: string;
+    password?: string;
+    remember?: boolean;
+  };
+  if (!username?.trim() || !password) {
+    res.status(400).json({ error: '请输入账号和密码' });
+    return;
+  }
+  const user = authenticateUser(username, password);
+  if (!user) {
+    res.status(401).json({ error: '账号或密码错误' });
+    return;
+  }
+  const ttlDays = remember === false ? 1 : 14;
+  const session = createSession(user.id, ttlDays);
+  setSessionCookie(res, session.token, ttlDays);
+  res.json({ user, token: session.token, expiresAt: session.expiresAt });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractSessionTokenFromHeaders(req.headers);
+  deleteSession(token);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+// Protect all other /api/* routes with session auth
+app.use('/api', (req, res, next) => {
+  const token = extractSessionTokenFromHeaders(req.headers);
+  const user = getSessionUser(token);
+  if (!user) {
+    res.status(401).json({ error: '未登录或登录已过期，请重新登录' });
+    return;
+  }
+  (req as express.Request & { authUser?: typeof user }).authUser = user;
+  next();
+});
+
+app.post('/api/auth/change-password', (req, res) => {
+  const authUser = (req as express.Request & { authUser?: { id: string } }).authUser;
+  if (!authUser) {
+    res.status(401).json({ error: '未登录' });
+    return;
+  }
+  const { currentPassword, newPassword } = req.body as {
+    currentPassword?: string;
+    newPassword?: string;
+  };
+  const result = updateUserPassword(authUser.id, currentPassword || '', newPassword || '');
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || '密码修改失败' });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 // Filesystem browsing & Windows native folder picker
@@ -266,6 +397,45 @@ app.post('/api/workspaces/:id/env-files/read', (req, res) => {
   try {
     const vars = readWorkspaceEnvFile(ws.rootPath, fileName.trim());
     res.json({ fileName: fileName.trim(), vars });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/workspaces/:id/env-files/content', (req, res) => {
+  const ws = getWorkspace(req.params.id);
+  if (!ws) {
+    res.status(404).json({ error: '工作区不存在' });
+    return;
+  }
+  const fileName = typeof req.query.fileName === 'string' ? req.query.fileName.trim() : '';
+  if (!fileName) {
+    res.status(400).json({ error: '请指定要读取的 .env 文件名' });
+    return;
+  }
+  try {
+    const detail = readWorkspaceEnvFileDetailed(ws.rootPath, fileName);
+    res.json(detail);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.put('/api/workspaces/:id/env-files/content', (req, res) => {
+  const ws = getWorkspace(req.params.id);
+  if (!ws) {
+    res.status(404).json({ error: '工作区不存在' });
+    return;
+  }
+  const { fileName, rawContent } = req.body as { fileName?: string; rawContent?: string };
+  if (!fileName?.trim()) {
+    res.status(400).json({ error: '请指定要保存的 .env 文件名' });
+    return;
+  }
+  try {
+    const saved = writeWorkspaceEnvFile(ws.rootPath, fileName.trim(), String(rawContent ?? ''));
+    const envFiles = findWorkspaceEnvFiles(ws.rootPath);
+    res.json({ ...saved, envFiles });
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }

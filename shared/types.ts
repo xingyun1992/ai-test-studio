@@ -445,6 +445,28 @@ export interface TraceFramesResponse {
   snapshots: TraceSnapshotItem[];
 }
 
+export interface AuthUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: 'admin' | 'member';
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  user: AuthUser | null;
+  usingDefaultAdmin?: boolean;
+  defaultUsername?: string;
+}
+
+export interface EnvFileContentResponse {
+  fileName: string;
+  rawContent: string;
+  vars: WorkspaceEnvVar[];
+  exists: boolean;
+}
+
 export interface WsServerMessage {
   type: 'run:update' | 'run:log' | 'run:complete' | 'tasks:update';
   runId: string;

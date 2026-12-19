@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type {
+  AuthUser,
   RunListItem,
   TestPreset,
   TestRunRecord,
@@ -95,6 +97,29 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_presets_workspace
     ON test_presets(workspace_id, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'admin',
+    password_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    is_default_password INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_sessions_user
+    ON sessions(user_id);
 `);
 
 // Safe incremental migration for existing studio.db databases
@@ -438,4 +463,143 @@ export function deleteRunRecord(runId: string): boolean {
     return true;
   }
   return false;
+}
+
+// ============================================================
+// Auth Users & Persistent Sessions
+// ============================================================
+
+const DEFAULT_ADMIN_USER = (process.env.STUDIO_ADMIN_USER || 'admin').trim() || 'admin';
+const DEFAULT_ADMIN_PASSWORD = process.env.STUDIO_ADMIN_PASSWORD || 'admin123';
+
+function hashPassword(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function verifyPasswordHash(password: string, salt: string, expectedHex: string): boolean {
+  try {
+    const actual = Buffer.from(hashPassword(password, salt), 'hex');
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+function mapUserRow(row: Record<string, unknown>): AuthUser {
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    displayName: String(row.display_name || row.username),
+    role: row.role === 'member' ? 'member' : 'admin',
+    createdAt: String(row.created_at),
+  };
+}
+
+export function ensureDefaultAdminUser(): void {
+  const row = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
+  if (Number(row?.cnt || 0) > 0) return;
+  const now = new Date().toISOString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(DEFAULT_ADMIN_PASSWORD, salt);
+  db.prepare(`
+    INSERT INTO users (id, username, display_name, role, password_hash, salt, is_default_password, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    `usr-${crypto.randomBytes(4).toString('hex')}`,
+    DEFAULT_ADMIN_USER,
+    '管理员',
+    'admin',
+    passwordHash,
+    salt,
+    process.env.STUDIO_ADMIN_PASSWORD ? 0 : 1,
+    now,
+    now
+  );
+}
+
+ensureDefaultAdminUser();
+
+export function isUsingDefaultAdminAccount(): { usingDefaultAdmin: boolean; defaultUsername: string } {
+  const row = db
+    .prepare('SELECT username, is_default_password FROM users WHERE username = ?')
+    .get(DEFAULT_ADMIN_USER) as { username: string; is_default_password: number } | undefined;
+  return {
+    usingDefaultAdmin: Boolean(row && Number(row.is_default_password) === 1),
+    defaultUsername: DEFAULT_ADMIN_USER,
+  };
+}
+
+export function authenticateUser(username: string, password: string): AuthUser | null {
+  const clean = (username || '').trim();
+  if (!clean || !password) return null;
+  const row = db
+    .prepare('SELECT * FROM users WHERE username = ?')
+    .get(clean) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const ok = verifyPasswordHash(password, String(row.salt), String(row.password_hash));
+  return ok ? mapUserRow(row) : null;
+}
+
+export function updateUserPassword(
+  userId: string,
+  currentPassword: string,
+  newPassword: string
+): { ok: boolean; error?: string } {
+  const row = db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
+  if (!row) return { ok: false, error: '用户不存在' };
+  if (!verifyPasswordHash(currentPassword, String(row.salt), String(row.password_hash))) {
+    return { ok: false, error: '当前密码不正确' };
+  }
+  if (!newPassword || newPassword.length < 6) {
+    return { ok: false, error: '新密码长度至少需要 6 位' };
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(newPassword, salt);
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE users
+    SET password_hash = ?, salt = ?, is_default_password = 0, updated_at = ?
+    WHERE id = ?
+  `).run(passwordHash, salt, now, userId);
+  return { ok: true };
+}
+
+export function createSession(userId: string, ttlDays = 7): { token: string; expiresAt: string } {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = new Date();
+  const expires = new Date(now.getTime() + Math.max(1, ttlDays) * 24 * 60 * 60 * 1000);
+  db.prepare(`
+    INSERT INTO sessions (token, user_id, expires_at, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(token, userId, expires.toISOString(), now.toISOString());
+  // Opportunistic cleanup of expired sessions
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now.toISOString());
+  return { token, expiresAt: expires.toISOString() };
+}
+
+export function getSessionUser(token: string | null | undefined): AuthUser | null {
+  if (!token) return null;
+  const row = db
+    .prepare(`
+      SELECT u.*, s.expires_at
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token = ?
+    `)
+    .get(token) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  if (new Date(String(row.expires_at)).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  return mapUserRow(row);
+}
+
+export function deleteSession(token: string | null | undefined): void {
+  if (!token) return;
+  db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
 }

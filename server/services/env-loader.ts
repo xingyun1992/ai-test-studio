@@ -34,6 +34,7 @@ export function findWorkspaceEnvFiles(rootPath: string): string[] {
 
 /**
  * Resolve a relative `.env*` path safely within the workspace root.
+ * Only permits `.env` or `.env.<suffix>` files directly inside the workspace root (or safe relative subpaths whose basename matches `.env*`).
  */
 export function resolveSafeEnvFilePath(rootPath: string, relFile: string): string | null {
   const trimmed = (relFile || '').trim();
@@ -45,23 +46,81 @@ export function resolveSafeEnvFilePath(rootPath: string, relFile: string): strin
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     return null;
   }
+  if (!ENV_FILE_RE.test(path.basename(abs))) {
+    return null;
+  }
   return abs;
+}
+
+/**
+ * Read raw text and parsed variables from a `.env*` file inside a workspace root.
+ */
+export function readWorkspaceEnvFileDetailed(
+  rootPath: string,
+  relFile: string
+): { fileName: string; rawContent: string; vars: WorkspaceEnvVar[]; exists: boolean } {
+  const trimmed = (relFile || '').trim();
+  const abs = resolveSafeEnvFilePath(rootPath, trimmed);
+  if (!abs) {
+    throw new Error(`非法的环境变量文件名（仅允许项目根目录下的 .env 或 .env.* 文件）：${relFile}`);
+  }
+  if (!fs.existsSync(abs)) {
+    return {
+      fileName: trimmed,
+      rawContent: '',
+      vars: [],
+      exists: false,
+    };
+  }
+  const stat = fs.statSync(abs);
+  if (!stat.isFile()) {
+    throw new Error(`目标路径不是文件：${relFile}`);
+  }
+  const rawContent = fs.readFileSync(abs, 'utf8');
+  return {
+    fileName: trimmed,
+    rawContent,
+    vars: parseDotEnvText(rawContent),
+    exists: true,
+  };
+}
+
+/**
+ * Write raw content safely back to a `.env*` file inside a workspace root.
+ */
+export function writeWorkspaceEnvFile(
+  rootPath: string,
+  relFile: string,
+  rawContent: string
+): { fileName: string; rawContent: string; vars: WorkspaceEnvVar[] } {
+  const trimmed = (relFile || '').trim();
+  const abs = resolveSafeEnvFilePath(rootPath, trimmed);
+  if (!abs) {
+    throw new Error(`非法的环境变量文件名（仅允许 .env 或 .env.* 文件）：${relFile}`);
+  }
+  // Ensure parent dir exists inside workspace root
+  const parentDir = path.dirname(abs);
+  if (!fs.existsSync(parentDir)) {
+    throw new Error(`目标目录不存在：${path.relative(rootPath, parentDir)}`);
+  }
+  const normalizedContent = rawContent.replace(/\r\n/g, '\n');
+  fs.writeFileSync(abs, normalizedContent, 'utf8');
+  return {
+    fileName: trimmed,
+    rawContent: normalizedContent,
+    vars: parseDotEnvText(normalizedContent),
+  };
 }
 
 /**
  * Read and parse a `.env*` file inside a workspace root.
  */
 export function readWorkspaceEnvFile(rootPath: string, relFile: string): WorkspaceEnvVar[] {
-  const abs = resolveSafeEnvFilePath(rootPath, relFile);
-  if (!abs || !fs.existsSync(abs)) {
+  const detail = readWorkspaceEnvFileDetailed(rootPath, relFile);
+  if (!detail.exists) {
     throw new Error(`未找到环境变量文件：${relFile}`);
   }
-  const stat = fs.statSync(abs);
-  if (!stat.isFile()) {
-    throw new Error(`目标路径不是文件：${relFile}`);
-  }
-  const content = fs.readFileSync(abs, 'utf8');
-  return parseDotEnvText(content);
+  return detail.vars;
 }
 
 /**
