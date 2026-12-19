@@ -470,6 +470,75 @@ app.post('/api/runs/:runId/rerun-failed', (req, res) => {
   }
 });
 
+app.post('/api/runs/:runId/resume', (req, res) => {
+  const oldRun = runner.getLiveRun(req.params.runId);
+  if (!oldRun) {
+    res.status(404).json({ error: '原运行记录不存在' });
+    return;
+  }
+  if (oldRun.status === 'running' || oldRun.status === 'queued') {
+    res.status(409).json({ error: '该任务当前仍在执行或排队中，无需续跑。' });
+    return;
+  }
+  const ws = getWorkspace(oldRun.workspaceId);
+  if (!ws) {
+    res.status(404).json({ error: '所属工作区不存在' });
+    return;
+  }
+  const includeFailed = Boolean((req.body as { includeFailed?: boolean } | undefined)?.includeFailed);
+  const isStoppedOrError = oldRun.status === 'stopped' || oldRun.status === 'error';
+
+  const isSetupCase = (c: (typeof oldRun.cases)[number]) =>
+    c.projectName.toLowerCase().endsWith('-setup') || c.file.toLowerCase().includes('.setup.');
+
+  const unfinished = oldRun.cases.filter((c) => {
+    if (c.status === 'pending' || c.status === 'running' || c.status === 'interrupted') {
+      return true;
+    }
+    if (isStoppedOrError && c.status === 'skipped') {
+      return true;
+    }
+    if (includeFailed && (c.status === 'failed' || c.status === 'timedOut')) {
+      return true;
+    }
+    return false;
+  });
+
+  // Prefer business cases when any exist (Playwright automatically runs setup project dependencies)
+  const bizUnfinished = unfinished.filter((c) => !isSetupCase(c));
+  const selected = bizUnfinished.length > 0 ? bizUnfinished : unfinished;
+
+  const remainingTargets = selected.map((c) => ({
+    id: c.id,
+    caseKey: c.caseKey,
+    projectName: c.projectName,
+    file: c.file,
+    ...(c.sourceFile ? { sourceFile: c.sourceFile } : {}),
+    line: c.line,
+    title: c.title,
+    suitePath: c.suitePath,
+  }));
+
+  if (remainingTargets.length === 0) {
+    res.status(400).json({ error: '该次运行已无未执行的剩余用例。' });
+    return;
+  }
+
+  try {
+    const run = runner.startRun(ws, {
+      ...oldRun.options,
+      targets: remainingTargets,
+      label: includeFailed
+        ? `续跑剩余+失败 (${remainingTargets.length} 条)`
+        : `续跑剩余 (${remainingTargets.length} 条)`,
+    });
+    const queuePosition = runner.getQueuePosition(ws.id, run.id);
+    res.status(201).json({ run, queuePosition, resumedCount: remainingTargets.length });
+  } catch (err) {
+    res.status(409).json({ error: (err as Error).message });
+  }
+});
+
 app.post('/api/runs/:runId/open-trace', (req, res) => {
   const run = runner.getLiveRun(req.params.runId);
   if (!run) {

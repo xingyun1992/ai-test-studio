@@ -330,6 +330,7 @@ export interface RunSummary {
   failed: number;
   skipped: number;
   running: number;
+  remaining: number;
   passRate: number;
   durationMs: number;
   newFailures: number;
@@ -357,6 +358,7 @@ export interface TaskQueueItem {
   failed: number;
   skipped: number;
   running: number;
+  remaining: number;
   passRate: number;
   currentCaseKey?: string;
   currentCaseTitle?: string;

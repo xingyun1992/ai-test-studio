@@ -131,9 +131,19 @@ export class PlaywrightRunnerService {
         c.status === 'passed' ||
         c.status === 'failed' ||
         c.status === 'timedOut' ||
-        c.status === 'skipped' ||
-        c.status === 'interrupted'
+        c.status === 'skipped'
     ).length;
+    const total = run.summary.total || run.cases.length;
+    const remaining =
+      run.status === 'stopped' || run.status === 'error'
+        ? run.cases.filter(
+            (c) =>
+              c.status === 'pending' ||
+              c.status === 'running' ||
+              c.status === 'interrupted' ||
+              c.status === 'skipped'
+          ).length
+        : Math.max(0, total - completed);
     const durationMs =
       run.status === 'running'
         ? Math.max(0, Date.now() - new Date(run.startedAt).getTime())
@@ -150,12 +160,13 @@ export class PlaywrightRunnerService {
       finishedAt: run.finishedAt,
       durationMs,
       queuePosition,
-      total: run.summary.total || run.cases.length,
+      total,
       completed,
       passed: run.summary.passed,
       failed: run.summary.failed,
       skipped: run.summary.skipped,
       running: run.summary.running,
+      remaining,
       passRate: run.summary.passRate,
       currentCaseKey: runningCase?.caseKey,
       currentCaseTitle: runningCase?.title,
@@ -194,6 +205,12 @@ export class PlaywrightRunnerService {
         if (seen.has(r.id)) continue;
         if (r.status === 'running' || r.status === 'queued') continue;
         seen.add(r.id);
+        const executedCount = r.passed + r.failed;
+        const completedCount = Math.min(r.total, executedCount + r.skipped);
+        const remainingCount =
+          r.status === 'stopped' || r.status === 'error'
+            ? Math.max(0, r.total - executedCount)
+            : Math.max(0, r.total - completedCount);
         items.push({
           id: r.id,
           workspaceId: r.workspaceId,
@@ -206,11 +223,12 @@ export class PlaywrightRunnerService {
           durationMs: r.durationMs,
           queuePosition: null,
           total: r.total,
-          completed: Math.min(r.total, r.passed + r.failed + r.skipped),
+          completed: completedCount,
           passed: r.passed,
           failed: r.failed,
           skipped: r.skipped,
           running: 0,
+          remaining: remainingCount,
           passRate: r.passRate,
         });
         addedRecent += 1;

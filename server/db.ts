@@ -351,6 +351,11 @@ export function markStaleRunningRunsAsStopped(): void {
       const rec = JSON.parse(row.run_json) as TestRunRecord;
       rec.status = 'stopped';
       rec.finishedAt = now;
+      for (const c of rec.cases || []) {
+        if (c.status === 'running') {
+          c.status = 'interrupted';
+        }
+      }
       saveRunRecord(rec);
     } catch {
       db.prepare("UPDATE test_runs SET status = 'stopped', finished_at = ? WHERE id = ?").run(

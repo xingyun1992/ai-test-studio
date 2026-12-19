@@ -77,6 +77,7 @@ export function buildRunSummary(
   }
 
   const total = cases.length;
+  const remaining = Math.max(0, total - passed - failed - skipped);
   const executed = passed + failed;
   const passRate = executed > 0 ? Number(((passed / executed) * 100).toFixed(1)) : 0;
   const moduleBreakdown = Array.from(moduleMap.values());
@@ -146,6 +147,7 @@ export function buildRunSummary(
     failed,
     skipped,
     running,
+    remaining,
     passRate,
     durationMs,
     newFailures,
